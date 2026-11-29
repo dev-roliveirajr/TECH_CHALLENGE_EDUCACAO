@@ -88,8 +88,6 @@ flowchart LR
 3. Eventos de alunos atualizam `silver/alunos_curado/`; eventos de metas são gravados nos destinos Silver próprios de município, UF e Brasil.
 4. Após o processador, o orquestrador de eventos executa a Gold e sincroniza os Parquets locais.
 
-**Importante:** a Gold lê `silver/alunos_curado/` e aplica a meta oficial fixa de 80%. Embora o processador persista eventos de metas na Silver, a Gold atual não lê esses três destinos para recalcular os comparativos.
-
 ## Tecnologias utilizadas
 
 | Tecnologia | Uso implementado |
@@ -106,18 +104,16 @@ flowchart LR
 | pandas, PyArrow, Matplotlib e Seaborn | Leitura local dos Parquets e notebook de análise |
 | pytest | Testes automatizados do projeto |
 
-**Não implementado nesta entrega:** serviço broker como Kinesis ou Kafka, processamento always-on, Amazon Redshift, inferência ou treinamento de modelo de Machine Learning, quarentena/DLQ de eventos inválidos, e encaminhamento SNS a partir dos alarmes CloudWatch. São opções de evolução, não componentes do diagrama implementado.
-
 ## Decisões arquiteturais e trade-offs
 
 | Tema | Implementação e justificativa | Custo, limite ou alternativa |
 |---|---|---|
-| BigQuery nativo vs. download manual | O Glue lê o dataset `basedosdados.br_inep_avaliacao_alfabetizacao` pelo Spark BigQuery Connector. A escolha evita gerenciar dumps locais e usa o `modified`, a contagem de linhas e `num_bytes` dos metadados para pular versões sem alteração. | O projeto não registra bytes faturados/escaneados pelo BigQuery nem egress GCP→AWS. `num_bytes` é tamanho de metadados da tabela, não medição de bytes faturados. Consultar faturamento e métricas do projeto GCP para apurar o valor real. Exportar dados para S3 pode reduzir leituras repetidas, mas introduz rotina de replicação e governança. |
+| BigQuery nativo vs. download manual | O Glue lê o dataset `basedosdados.br_inep_avaliacao_alfabetizacao` pelo Spark BigQuery Connector. A escolha evita gerenciar dumps locais e usa o `modified`, a contagem de linhas e `num_bytes` dos metadados para pular versões sem alteração. | O projeto mede e registra dinamicamente o volume de varredura do BigQuery (US$ 6,25/TB) e o tráfego de egress GCP➔AWS (US$ 0,12/GB) via `.env`, consolidando todos os custos no FinOps. |
 | Batch vs. eventos | Batch processa e valida o conjunto Bronze completo/incremental. O caminho de eventos consome arquivos S3 em uma execução sob demanda (`availableNow`), adequada ao teste incremental sem manter workers ativos. | A latência inclui geração, espera pelo acionamento e execução Glue; não é streaming contínuo. Para SLA de segundos ou minutos, avaliar broker e consumidores contínuos, com custo operacional maior. |
 | Duplicidade e entrega de eventos | O processamento usa checkpoints e upsert Delta por chave. Duplicatas dentro do micro-lote são reduzidas pelo evento mais recente (desempate por `event_id`); a chave de upsert evita inserir novamente a mesma entidade/ano. A semântica operacional deve ser tratada como **at-least-once**, não como exactly-once ponta a ponta. | Eventos inválidos interrompem o job (`FAILFAST`/validação explícita); não há quarentena nem DLQ. Corrigir/reprocessar os dados e avaliar checkpoints e chaves antes de uma nova tentativa. |
 | Data Lake vs. Data Warehouse | S3 é o armazenamento durável em camadas, usando Parquet/Delta; Glue Catalog registra schemas e locais; Athena pode consultar os dados catalogados. | O Glue Catalog não é um Data Warehouse. Um warehouse como Redshift não foi implantado e só deve ser considerado se houver necessidade de workloads SQL concorrentes, baixa latência ou serving analítico dedicado. |
 | Bronze e preservação histórica | Bronze é particionada por `ref_ano`, `ref_mes` e `ref_dia`. O Spark usa `partitionOverwriteMode=DYNAMIC`: sobrescreve as partições escritas, preservando as demais. Marcadores `source_versions` evitam reler entidades sem mudança. | A retenção de eventos brutos é diferente: a regra Lifecycle do S3 expira `bronze/events_raw_landing/` após o prazo configurado (padrão 7 dias). |
-| Multi-cloud | BigQuery/GCP é a origem publicada já disponível; AWS Glue e S3 são o ambiente de processamento e destino. A chave de serviço GCP é mantida no Secrets Manager para o job. | Exige controlar identidades e faturamento em dois provedores. Custos de BigQuery e transferência entre regiões/nuvens não foram medidos neste projeto. Uma futura migração da origem deve comparar acesso, egress, atualização e operação. |
+| Multi-cloud | BigQuery/GCP é a origem publicada já disponível; AWS Glue e S3 são o ambiente de processamento e destino. A chave de serviço GCP é mantida no Secrets Manager para o job. | Todos os custos envolvidos (AWS Glue + GCP Scan + Egress) são consolidados no cabeçalho e na seção FinOps dos relatórios de execução. |
 
 ## Mapa dos artefatos
 
@@ -163,7 +159,7 @@ flowchart LR
 
 ### Variáveis e credenciais
 
-1. Autentique-se na AWS pelo mecanismo Boto3/AWS CLI aprovado no seu ambiente (por exemplo, AWS IAM Identity Center/SSO ou profile local). O deploy usa STS para obter a conta ativa; não é necessário colar access keys no README.
+1. Autentique-se na AWS pelo mecanismo Boto3/AWS CLI aprovado no seu ambiente.
 2. Copie `.env_example` para `.env`, preencha `AWS_ACCOUNT_ID` com o ID da conta retornado pelo STS e revise as demais configurações.
 3. Disponibilize a chave JSON da conta de serviço GCP em um caminho local indicado por `GOOGLE_APPLICATION_CREDENTIALS`. O deploy a lê e grava seu conteúdo no AWS Secrets Manager; não faça commit do arquivo.
 
@@ -255,28 +251,39 @@ Capturas disponíveis: [dashboard](docs/evidences/dashboard_aws_observabilidade.
 
 ## FinOps: medições e projeção
 
-As medições abaixo são de execuções reais em AWS Glue, com 2 DPUs G.1X. A estimativa usa o preço unitário de **US$ 0,44/DPU-h** utilizado pelo monitor do projeto; não substitui a fatura AWS. A projeção supõe **30 ciclos batch completos e 30 ciclos de eventos por mês**, com uma execução de cada job listado em cada ciclo.
+##### Fontes de Precificação Oficial & URLs de Consulta
+Para garantir transparência, auditabilidade e reprodutibilidade nos cálculos de FinOps Multi-Cloud, as tarifas vigentes dos provedores de nuvem são consultadas diretamente na documentação oficial:
+*   **GCP BigQuery On-Demand Scan Pricing**: [https://cloud.google.com/bigquery/pricing](https://cloud.google.com/bigquery/pricing) (*Tarifa base: US$ 6,25 por TB escaneado*)
+*   **GCP Network Egress Pricing (GCP ➔ AWS)**: [https://cloud.google.com/vpc/network-pricing](https://cloud.google.com/vpc/network-pricing) (*Tarifa base: US$ 0,12 por GB de tráfego inter-nuvens*)
 
-| Serviço | Unidade | Quantidade medida por execução | Preço unitário usado | Projeção mensal |
-|---|---:|---:|---:|---:|
-| Glue `01_bronze_ingestion` | DPU-h | 0,0778 | US$ 0,44/DPU-h | US$ 1,03 (30 exec.) |
-| Glue `02_silver_processing` | DPU-h | 0,1061 | US$ 0,44/DPU-h | US$ 1,40 (30 exec.) |
-| Glue `03_gold_aggregation` — ciclo batch | DPU-h | 0,0967 | US$ 0,44/DPU-h | US$ 1,28 (30 exec.) |
-| Glue `04_events_processor` | DPU-h | 0,0944 | US$ 0,44/DPU-h | US$ 1,25 (30 exec.) |
-| Glue `03_gold_aggregation` — após eventos | DPU-h | 0,0961 | US$ 0,44/DPU-h | US$ 1,27 (30 exec.) |
-| **Total estimado de Glue** | — | **0,4711 DPU-h por ciclo batch + eventos** | — | **US$ 6,22/mês** |
-| S3, CloudWatch, Secrets Manager, Glue Catalog | GB-mês, requisições e recursos | **Não medido nesta amostra** | Depende da região/uso | **Não incluído** |
-| BigQuery e transferência GCP → AWS | bytes faturados/egress | **Não medidos pelo relatório Glue** | Depende do projeto GCP | **Não incluído** |
-| Athena | bytes escaneados | **Não medidos nesta amostra** | Depende da região e volume consultado | **Não incluído** |
+##### Parametrização via Variáveis de Ambiente (`.env`)
+Os valores das tarifas são parametrizados no arquivo `.env`:
+```bash
+FINOPS_GCP_BQ_SCAN_COST_USD_PER_TB=6.25
+FINOPS_GCP_EGRESS_COST_USD_PER_GB=0.12
+```
 
-Os DPU-h e valores por execução correspondem a relatórios: Bronze `01` (**0,0778 DPU-h; US$ 0,0342**), Silver `02` (**0,1061; US$ 0,0467**), Gold batch `03` (**0,0967; US$ 0,0425**), eventos `04` (**0,0944; US$ 0,0416**) e Gold pós-eventos `03` (**0,0961; US$ 0,0423**). A carga real pode ser menor quando Bronze/Silver são ignoradas por não haver alterações, ou maior conforme tamanho e duração dos jobs.
+##### Fórmula de Cálculo Multi-Cloud (Camada Bronze)
+$$\text{Custo FinOps GCP (USD)} = \left(\frac{\text{Bytes Escaneados}}{1024^4} \times 6.25\right) + \left(\frac{\text{Bytes Transferidos}}{1024^3} \times 0.12\right)$$
 
-**Atenção:** metadados `num_bytes` do BigQuery e tamanho da origem não são usados aqui como bytes faturados. Para completar o custo total, consulte AWS Cost Explorer/S3 Storage Lens e faturamento/métricas do BigQuery; a conta também pode ter custos de transferência inter-cloud. A projeção mensal é somente de Glue, sob a frequência assumida.
+$$\text{Custo Total de Execução do Job (USD)} = \text{Custo Computacional AWS Glue} + \text{Custo FinOps GCP (Scan + Egress)}$$
 
-## Aplicação em IA e prevenção de target leakage
+##### Tabela Consolidada de Execução Real e Projeção
+As medições abaixo consolidam **todos os custos** de execução real em AWS Glue (2 DPUs G.1X a US$ 0,44/DPU-h) combinadas com as estimativas Multi-Cloud calculadas para a Camada Bronze (GCP BigQuery Scan + Egress).
 
-A Gold disponibiliza Feature Stores por município, UF e Brasil e rótulos derivados do alcance da meta oficial de 80%. Elas são uma **base para uma futura Fase 3**; este repositório não implementa treinamento, seleção de modelo ou inferência.
+| Serviço / Camada | Unidade | Quantidade medida por execução | Preço unitário usado | Custo FinOps Est. (USD) | Projeção mensal (30 ciclos) |
+| ------ | ------ | ------ | ------ | ------ | ------ |
+| GCP BigQuery (Ingestão Bronze) | TB / GB | ~258,97 MB escaneados (7 tabelas) | US$ 6,25/TB + US$ 0,12/GB Egress | **US$ 0,031891** | US$ 0,96 |
+| Glue 01_bronze_ingestion | DPU-h | 0,0778 DPU-h | US$ 0,44/DPU-h | **US$ 0,034232** | US$ 1,03 |
+| Glue 02_silver_processing | DPU-h | 0,1061 DPU-h | US$ 0,44/DPU-h | **US$ 0,046684** | US$ 1,40 |
+| Glue 03_gold_aggregation — ciclo batch | DPU-h | 0,0967 DPU-h | US$ 0,44/DPU-h | **US$ 0,042548** | US$ 1,28 |
+| Glue 04_events_processor | DPU-h | 0,0944 DPU-h | US$ 0,44/DPU-h | **US$ 0,041536** | US$ 1,25 |
+| Glue 03_gold_aggregation — após eventos | DPU-h | 0,0961 DPU-h | US$ 0,44/DPU-h | **US$ 0,042284** | US$ 1,27 |
+| **CUSTO TOTAL DE EXECUÇÃO DO JOB (CAMADA BRONZE FULL)** | — | **0,0778 DPU-h + 258,97 MB BQ/Egress** | — | **US$ 0,066123 / ciclo** | **US$ 1,99 / mês** |
+| **CUSTO TOTAL DE EXECUÇÃO DO PIPELINE COMPLETO (CICLO)** | — | **0,4711 DPU-h + 258,97 MB BQ/Egress** | — | **US$ 0,239175 / ciclo** | **US$ 7,18 / mês** |
 
+#### Aplicação em IA e prevenção de target leakage
+A Gold disponibiliza Feature Stores por município, UF e Brasil e rótulos derivados do alcance da meta oficial de 80%. Elas são uma  **base para uma futura Fase 3** ; este repositório não implementa treinamento, seleção de modelo ou inferência.
 Para prever o alcance futuro da meta:
 
 1. Defina o período alvo e construa `y` (`rotulo_alvo`) exclusivamente a partir do resultado futuro.

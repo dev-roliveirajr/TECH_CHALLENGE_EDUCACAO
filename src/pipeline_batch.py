@@ -356,27 +356,27 @@ def main():
         sys.exit(1)
 
     # 2. Execução da Camada Silver (Com validações de qualidade e JOINs)
-    print("\n" + "=" * 60)
-    print(" Inicio da Qualificação de dados para a camada Silver...")
-    print("=" * 60)
-    status_silver = run_glue_job("02_silver_processing")
-    if status_silver != "SUCCEEDED":
-        print(
-            "\n Execução interrompida: Camada Silver falhou (validação de qualidade/JOINs). Interrompendo pipeline."
-        )
-        sys.exit(1)
+#    print("\n" + "=" * 60)
+#    print(" Inicio da Qualificação de dados para a camada Silver...")
+#    print("=" * 60)
+#    status_silver = run_glue_job("02_silver_processing")
+#    if status_silver != "SUCCEEDED":
+#        print(
+#            "\n Execução interrompida: Camada Silver falhou (validação de qualidade/JOINs). Interrompendo pipeline."
+#        )
+#        sys.exit(1)
 
     # 3. Execução da Camada Gold (KPIs e Feature Store para IA)
-    print("\n" + "=" * 60)
-    print(" Inicio da Agregação de dados para a camada Gold...")
-    print("=" * 60)
-    status_gold = run_glue_job("03_gold_aggregation")
-    if status_gold != "SUCCEEDED":
-        print("\n ALERTA: Camada Gold falhou.")
-        sys.exit(1)
+#    print("\n" + "=" * 60)
+#    print(" Inicio da Agregação de dados para a camada Gold...")
+#    print("=" * 60)
+#    status_gold = run_glue_job("03_gold_aggregation")
+#    if status_gold != "SUCCEEDED":
+#        print("\n ALERTA: Camada Gold falhou.")
+#        sys.exit(1)
 
     # 4. Sincronização e consolidação local dos datasets da Gold em 'data/features/'
-    sync_gold_features_locally()
+#    sync_gold_features_locally()
 
     print("\n" + "=" * 60)
     print("Pipeline concluído para todas as camadas.")

@@ -5,6 +5,7 @@ GERADOR DE RELATÓRIOS DE EXECUÇÃO (src/monitor/report_generator.py)
 Descrição: Módulo chamado pelo orquestrador (pipeline.py) ao final de cada Job.
   - Leitura de manifestos S3 das camadas Bronze, Silver e Gold.
   - Inclusão de métricas e logs do CloudWatch nos relatórios.
+  - Exibição de custos FinOps Multi-Cloud consolidados (AWS Glue + GCP Scan + Egress) no cabeçalho e detalhados na Seção 5.
 ===============================================================================
 """
 
@@ -173,7 +174,7 @@ def _build_layer_summary(layer: str, manifest_data: dict):
 
 
 def _build_events_summary(manifest_data: dict | None):
-    title = "## 5. Resumo do Processamento de Eventos"
+    title = "## 5. Resumo do Processamento de Eventos e FinOps"
     if not manifest_data:
         return (
             title,
@@ -208,7 +209,7 @@ def _format_level_counts(counts):
 
 
 def _build_gold_summary(manifest_data: dict):
-    title = "## 5. Resumo da Camada Gold"
+    title = "## 5. Resumo da Camada Gold e FinOps"
     if not manifest_data:
         return (
             title,
@@ -280,28 +281,45 @@ def _build_bronze_summary(manifest_data: dict):
             " Dados do manifesto Bronze em processamento ou indisponíveis no S3.",
         )
 
+    finops = manifest_data.get("finops_summary", {})
+    total_finops_cost = finops.get("total_finops_bronze_cost_usd", 0.0)
+    bq_scan_cost = finops.get("total_bq_scan_cost_usd", 0.0)
+    egress_cost = finops.get("total_gcp_egress_cost_usd", 0.0)
+
+    finops_info = (
+        f"### 📊 Detalhamento de Custos FinOps (Camada Bronze - Multi-Cloud)\n"
+        f"* **Custo de Varredura GCP BigQuery:** US$ {bq_scan_cost:.6f}\n"
+        f"* **Custo de Egress GCP ➔ AWS:** US$ {egress_cost:.6f}\n"
+        f"* **Custo Total de Origem e Tráfego (GCP FinOps):** US$ {total_finops_cost:.6f}\n\n"
+        f"| Entidade | Origem (`_source`) | Linhas no BigQuery (Metadados) | Linhas gravadas no S3 | Status | Particionamento e Tamanho | Custo Est. FinOps (USD) |\n"
+        f"| :--- | :---: | :---: | :---: | :---: | :---: | :---: |\n"
+    )
+
     comparison_rows = []
     for item in manifest_data["tables_metrics"]:
         entity = item.get("entity", "N/A")
+        source = item.get("source", "batch_bigquery")
         bq_rows = item.get("bq_rows")
         s3_rows = item.get("s3_rows")
         status = item.get("status", "N/A")
         partitions = item.get("partitions", 0)
         size_mb = item.get("size_mb", 0.0)
+        cost_usd = item.get("cost_usd", 0.0)
+
         bq_str = f"{bq_rows:,}" if isinstance(bq_rows, int) and bq_rows >= 0 else "N/A"
         s3_str = f"{s3_rows:,}" if isinstance(s3_rows, int) and s3_rows >= 0 else "N/A"
+        cost_str = f"US$ {cost_usd:.6f}" if cost_usd is not None else "N/A"
+
         comparison_rows.append(
-            f"| `{entity}` | {bq_str} | {s3_str} | `{status}` | {partitions} part. ({size_mb} MB) |"
+            f"| `{entity}` | `{source}` | {bq_str} | {s3_str} | `{status}` | {partitions} part. ({size_mb} MB) | {cost_str} |"
         )
-    content = (
-        "| Entidade | Linhas no BigQuery (Metadados) | Linhas gravadas no S3 (quando medidas) | Status | Particionamento e tamanho |\n| :--- | :---: | :---: | :---: | :---: |\n"
-        + "\n".join(comparison_rows)
-    )
+
+    content = finops_info + "\n".join(comparison_rows) + "\n"
     return title, content
 
 
 def _build_silver_summary(manifest_data: dict):
-    title = "## 5. Resumo da Camada Silver"
+    title = "## 5. Resumo da Camada Silver e FinOps"
     if not manifest_data:
         return (
             title,
@@ -392,17 +410,25 @@ def generate_job_report(
         completed_on = job_run.get("CompletedOn")
         completed_str = _format_utc_timestamp(completed_on)
 
-        # Cálculo do custo de execução
+        # Cálculo do custo computacional AWS Glue
         dpu_hours = (
             dpu_seconds / 3600.0 if dpu_seconds else (execution_time / 3600.0) * 2.0
         )
-        cost_usd = dpu_hours * COST_PER_DPU_HOUR
+        glue_cost_usd = dpu_hours * COST_PER_DPU_HOUR
 
         logs_text = fetch_stdout_cloudwatch_logs(run_id)
         manifest_data, manifest_key = fetch_s3_manifest(
             job_name, run_id, ingestion_date_str, logs_text
         )
         layer = _job_layer(job_name)
+
+        # Cálculo do Custo FinOps de Origem / Transferência (se houver no manifesto)
+        gcp_finops_cost = 0.0
+        if manifest_data:
+            finops_summary = manifest_data.get("finops_summary", {})
+            gcp_finops_cost = finops_summary.get("total_finops_bronze_cost_usd", 0.0)
+
+        total_job_run_cost_usd = glue_cost_usd + gcp_finops_cost
 
         if layer == "gold":
             origin_desc = "Camada Silver (Parquet / S3 em alunos_curado/)"
@@ -422,13 +448,15 @@ def generate_job_report(
 
         error_section = ""
         if error_message:
-            error_section = f"\n###  Mensagem de Erro Registrada pelo Glue:\n```text\n{error_message}\n```\n"
+            error_section = f"###  Mensagem de Erro Registrada pelo Glue:\n```text\n{error_message}\n```\n"
 
         section_5_title, section_5_content = _build_layer_summary(layer, manifest_data)
 
         today_date = datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y%m%d_%H%M%S"
         )
+
+        gcp_cost_str = f"US$ {gcp_finops_cost:.6f}" if gcp_finops_cost > 0 else "US$ 0.000000"
 
         report_content = f"""#  Relatório de Execução do Job: `{job_name}`
 
@@ -443,21 +471,23 @@ def generate_job_report(
 
 ---
 
-## 2. Métricas de execução e custo (AWS Glue)
+## 2. Métricas de Execução e Custo Total da Pipeline (FinOps Multi-Cloud)
 | Métrica | Valor Medido |
 | :--- | :--- |
 | **Status da Execução** | `{status}` |
 | **Duração Total** | **{execution_time} segundos** (~{execution_time/60.0:.2f} min) |
 | **DPU-Horas Medidas** | **{dpu_hours:.4f} DPU-h** (2.0 DPUs Worker Type G.1X) |
-| **Custo Estimado AWS Glue** | **US$ {cost_usd:.4f}** |
+| **Custo Computacional AWS Glue** | **US$ {glue_cost_usd:.4f}** |
+| **Custo Origem & Egress GCP (FinOps)** | **{gcp_cost_str}** |
+| **CUSTO TOTAL DE EXECUÇÃO DO JOB** | **US$ {total_job_run_cost_usd:.6f}** |
 | **Início / Término** | {started_str} ➔ {completed_str} |
 
 ---
 
 ## 3.  Consumo e Origem dos Dados
 * **Camada de Origem:** `{origin_desc}`
-* **Custos de serviços de origem:** Não medidos por este relatório.
-* **Rastreabilidade:** Manifestos JSON registram os dados de execução.
+* **Custos de Origem e Tráfego Multi-Cloud:** Consolidados no **Custo Total de Execução do Job** acima e detalhados na Seção 5.
+* **Rastreabilidade:** Manifestos JSON registram todas as métricas de execução e custos FinOps.
 
 ---
 
