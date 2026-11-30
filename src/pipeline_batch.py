@@ -356,15 +356,15 @@ def main():
         sys.exit(1)
 
     # 2. Execução da Camada Silver (Com validações de qualidade e JOINs)
-#    print("\n" + "=" * 60)
-#    print(" Inicio da Qualificação de dados para a camada Silver...")
-#    print("=" * 60)
-#    status_silver = run_glue_job("02_silver_processing")
-#    if status_silver != "SUCCEEDED":
-#        print(
-#            "\n Execução interrompida: Camada Silver falhou (validação de qualidade/JOINs). Interrompendo pipeline."
-#        )
-#        sys.exit(1)
+    print("\n" + "=" * 60)
+    print(" Inicio da Qualificação de dados para a camada Silver...")
+    print("=" * 60)
+    status_silver = run_glue_job("02_silver_processing")
+    if status_silver != "SUCCEEDED":
+        print(
+            "\n Execução interrompida: Camada Silver falhou (validação de qualidade/JOINs). Interrompendo pipeline."
+        )
+        sys.exit(1)
 
     # 3. Execução da Camada Gold (KPIs e Feature Store para IA)
 #    print("\n" + "=" * 60)

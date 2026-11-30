@@ -7,7 +7,7 @@ Operações:
   - Credenciais GCP via AWS Secrets Manager.
   - Verificação de versão por metadados do BigQuery e estado registrado no S3.
   - Métricas FinOps Multi-Cloud dinâmicas (Varredura BQ + Egress GCP -> AWS).
-  - Rotulagem com _source='batch_bigquery'.
+  - Rotulagem com _source='basededados_bigquery'.
   - Particionamento de saída baseado em metadados de tamanho e configuração Spark.
 ===============================================================================
 """
@@ -91,7 +91,7 @@ FINOPS_GCP_EGRESS_COST_USD_PER_GB = float(
 )
 
 # Identificação de origem do dado ingerido
-SOURCE_DATA = "batch_bigquery"
+SOURCE_DATA = "basededados_bigquery"
 
 
 def calculate_finops_metrics(num_bytes):

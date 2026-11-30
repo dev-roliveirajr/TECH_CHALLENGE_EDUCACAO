@@ -11,6 +11,7 @@ JOIN relacional e verificação da taxa de correspondência.
 import sys
 import os
 import json
+import re
 import boto3
 import datetime
 from botocore.exceptions import ClientError
@@ -30,12 +31,14 @@ from manifest_lib import (
     get_latest_bronze_manifest,
     validate_bronze_manifest,
 )
-from gold_aggregation import normalize_official_targets
 from quality_lib import persist_quality_report, quality_check_result
 
 sc = SparkContext()
 glueContext = GlueContext(sc)
 spark = glueContext.spark_session
+
+# Identificação de origem do dado ingerido
+SOURCE_DATA = "basededados_bigquery"
 
 # Parâmetros passados pelo Glue Job
 args = getResolvedOptions(sys.argv, ["JOB_NAME", "GLUE_DATABASE_NAME"])
@@ -89,22 +92,14 @@ BLOCK_ON_FAILURE = (
     ).lower()
     == "true"
 )
-TARGETS_SHARED_ACROSS_SERIES_CONFIRMED = (
-    silver_options.get(
-        "OFFICIAL_TARGETS_SHARED_ACROSS_SERIES_CONFIRMED",
-        os.getenv("OFFICIAL_TARGETS_SHARED_ACROSS_SERIES_CONFIRMED", ""),
-    ).lower()
-    == "true"
-)
 
 BRONZE_PATH = f"s3://{S3_BUCKET}/bronze/"
 SILVER_PATH = f"s3://{S3_BUCKET}/silver/"
-SILVER_RUN_PATH = f"{SILVER_PATH}runs/{run_id}/"
-output_path = f"{SILVER_RUN_PATH}alunos_oficiais/"
+output_path = f"{SILVER_PATH}alunos_curado/"
 target_output_paths = {
-    "municipio": f"{SILVER_RUN_PATH}metas_oficiais/municipio/",
-    "uf": f"{SILVER_RUN_PATH}metas_oficiais/uf/",
-    "brasil": f"{SILVER_RUN_PATH}metas_oficiais/brasil/",
+    "municipio": f"{SILVER_PATH}metas_municipio/",
+    "uf": f"{SILVER_PATH}metas_uf/",
+    "brasil": f"{SILVER_PATH}metas_brasil/",
 }
 print("=" * 75)
 print(" Iniciando processamento da Camada Silver.")
@@ -136,7 +131,12 @@ manifest_prefixes, all_bronze_skipped = validate_bronze_manifest(
 print(f" Manifesto Bronze validado: " f"{bronze_manifest['manifest_s3_uri']}")
 
 # Ignora o reprocessamento quando a Bronze não mudou e a tabela Delta já existe.
-is_delta_existing = DeltaTable.isDeltaTable(spark, output_path)
+latest_approved_silver = get_latest_approved_silver_manifest(
+    s3_client,
+    S3_BUCKET,
+)
+silver_outputs_exist = bool(latest_approved_silver)
+run_table_suffix = re.sub(r"[^A-Za-z0-9_]", "_", run_id)[:40]
 
 
 def _print_table_preview(dataframe, columns):
@@ -359,6 +359,24 @@ def _rename_existing_columns(dataframe, rename_map):
 def _prepare_dimensions(tables):
     municipio = _drop_bronze_metadata(tables["municipio"])
     uf = _drop_bronze_metadata(tables["uf"])
+    meta_municipio = _drop_bronze_metadata(tables["meta_alfabetizacao_municipio"])
+
+    # Padronização de de-para para a coluna 'rede' na dimensão de metas (Texto -> Código Numérico Inep/Saeb)
+    rede_map = F.create_map(
+        [
+            F.lit("Municipal"),
+            F.lit("3"),
+            F.lit("Estadual"),
+            F.lit("2"),
+            F.lit("Federal"),
+            F.lit("1"),
+            F.lit("Pública"),
+            F.lit("7"),
+        ]
+    )
+    meta_municipio = meta_municipio.withColumn(
+        "rede", F.coalesce(rede_map[F.col("rede")], F.col("rede"))
+    )
 
     municipio_rename = {
         "taxa_alfabetizacao": "taxa_alfabetizacao_municipio",
@@ -421,23 +439,6 @@ def _join_and_check_quality(tables):
     return joined.drop("_municipio_match_key"), match_ratio, metrics
 
 
-def _apply_target_status(dataframe):
-    if (
-        "meta_alfabetizacao_2024" not in dataframe.columns
-        or "taxa_alfabetizacao_municipio" not in dataframe.columns
-    ):
-        return dataframe
-    return dataframe.withColumn(
-        "status_meta_2024",
-        F.when(F.col("meta_alfabetizacao_2024").isNull(), F.lit("Sem Meta Cadastrada"))
-        .when(
-            F.col("taxa_alfabetizacao_municipio") >= F.col("meta_alfabetizacao_2024"),
-            F.lit("Atingiu a Meta"),
-        )
-        .otherwise(F.lit("Não Atingiu a Meta")),
-    )
-
-
 def _persist_curated_dataset(dataframe):
     print("\n" + "#" * 75)
     print(" 7. Persistindo a Camada Silver em Delta Lake.")
@@ -448,7 +449,7 @@ def _persist_curated_dataset(dataframe):
     non_official = (
         dataframe.filter(
             F.col("_source").isNull()
-            | (F.col("_source") != F.lit("basedosdados_bigquery"))
+            | (F.col("_source") != F.lit(SOURCE_DATA))
         )
         .limit(1)
         .count()
@@ -456,18 +457,31 @@ def _persist_curated_dataset(dataframe):
     if non_official:
         raise ValueError(
             "A Silver oficial contém linhas sem proveniência "
-            "basedosdados_bigquery; a publicação foi bloqueada."
+            f"{SOURCE_DATA}; a publicação foi bloqueada."
         )
 
-    dataframe.write.format("delta").mode("overwrite").option(
-        "overwriteSchema", "true"
-    ).save(output_path)
-    print(" Snapshot oficial de alunos gravado em Delta.")
+    if DeltaTable.isDeltaTable(spark, output_path):
+        print(
+            " Tabela Delta existente detectada. Executando MERGE INTO "
+            "(Upsert por id_aluno + ano)..."
+        )
+        delta_target = DeltaTable.forPath(spark, output_path)
+        delta_target.alias("target").merge(
+            source=dataframe.alias("source"),
+            condition="target.id_aluno = source.id_aluno AND target.ano = source.ano",
+        ).whenMatchedUpdateAll().whenNotMatchedInsertAll().execute()
+        print("  Operação MERGE INTO executada com sucesso na tabela Delta Silver!")
+    else:
+        print(" Criando nova Tabela Delta Silver inicial...")
+        dataframe.write.format("delta").mode("overwrite").option(
+            "overwriteSchema", "true"
+        ).save(output_path)
+        print("  Tabela Delta Silver inicial gravada.")
 
     try:
         spark.sql(
             f"CREATE TABLE IF NOT EXISTS `{GLUE_DATABASE_NAME}`."
-            f"silver_alunos_oficiais_run_{run_table_suffix} "
+            f"silver_alunos_curado "
             f"USING DELTA LOCATION '{output_path}'"
         )
     except Exception as catalog_error:
@@ -477,15 +491,15 @@ def _persist_curated_dataset(dataframe):
         ) from catalog_error
     print(
         f" Tabela Silver registrada no Glue Data Catalog: "
-        f"{GLUE_DATABASE_NAME}.silver_alunos_oficiais_run_{run_table_suffix}"
+        f"{GLUE_DATABASE_NAME}.silver_alunos_curado"
     )
 
 
 def _persist_official_targets(targets):
     table_names_by_level = {
-        "municipio": f"silver_metas_oficiais_municipio_run_{run_table_suffix}",
-        "uf": f"silver_metas_oficiais_uf_run_{run_table_suffix}",
-        "brasil": f"silver_metas_oficiais_brasil_run_{run_table_suffix}",
+        "municipio": "silver_metas_municipio",
+        "uf": "silver_metas_uf",
+        "brasil": "silver_metas_brasil",
     }
     for level, dataframe in targets.items():
         target_path = target_output_paths[level]
@@ -505,7 +519,13 @@ def _persist_official_targets(targets):
             ) from catalog_error
 
 
-def _save_silver_manifest(metrics, match_ratio, output_rows):
+def _save_silver_manifest(
+    metrics,
+    match_ratio,
+    output_rows,
+    target_counts,
+    quality_report_uri,
+):
     try:
         manifest_data = {
             "job_name": job_name,
@@ -521,6 +541,12 @@ def _save_silver_manifest(metrics, match_ratio, output_rows):
             "join_match_ratio_percent": float(match_ratio),
             "s3_path": output_path,
             "silver_s3_prefix": output_path,
+            "silver_transform_version": SILVER_TRANSFORM_VERSION,
+            "official_student_s3_prefix": output_path,
+            "official_target_s3_prefixes": target_output_paths,
+            "official_target_rows_by_level": target_counts,
+            "source_manifest": bronze_manifest.get("manifest_s3_uri"),
+            "quality_report_s3_uri": quality_report_uri,
         }
         manifest_key = (
             f"auditoria/silver/ingestion_date={ingestion_date}/"
@@ -540,7 +566,12 @@ def _save_silver_manifest(metrics, match_ratio, output_rows):
     print(f" Manifesto Silver salvo: s3://{S3_BUCKET}/{manifest_key}")
 
 
-if is_delta_existing and all_bronze_skipped:
+if (
+    silver_outputs_exist
+    and all_bronze_skipped
+    and latest_approved_silver.get("silver_transform_version")
+    == SILVER_TRANSFORM_VERSION
+):
     print("\n" + "=" * 75)
     print(" A Camada Bronze não apresenta versões novas.")
     print(" O conjunto Delta existente será mantido.")
@@ -553,7 +584,21 @@ if is_delta_existing and all_bronze_skipped:
         "ingestion_date": ingestion_date,
         "status": "SKIPPED (Already Up-to-Date)",
         "gate_status": "APPROVED",
-        "s3_path": output_path,
+        "publication_status": "COMMITTED",
+        "quality_gate_passed": True,
+        "s3_path": latest_approved_silver["official_student_s3_prefix"],
+        "official_student_s3_prefix": latest_approved_silver[
+            "official_student_s3_prefix"
+        ],
+        "official_target_s3_prefixes": latest_approved_silver[
+            "official_target_s3_prefixes"
+        ],
+        "silver_transform_version": SILVER_TRANSFORM_VERSION,
+        "official_target_rows_by_level": latest_approved_silver.get(
+            "official_target_rows_by_level"
+        ),
+        "source_manifest": latest_approved_silver.get("source_manifest"),
+        "quality_report_s3_uri": latest_approved_silver.get("quality_report_s3_uri"),
     }
     manifest_key = (
         f"auditoria/silver/ingestion_date={ingestion_date}/"
@@ -606,10 +651,7 @@ else:
     # 4. Limpeza, padronização, JOIN relacional e validação de qualidade.
     df_joined, match_ratio, metrics = _join_and_check_quality(tables)
 
-    # Tripla Categorização do Status da Meta
-    df_joined = _apply_target_status(df_joined)
-
-    # Timestamp de enriquecimento da camada Silver
+    # Timestamp de processamento da camada Silver
     df_joined = df_joined.withColumn("_processed_silver_at", F.current_timestamp())
     output_rows = df_joined.count()
 
@@ -618,17 +660,37 @@ else:
         "uf": "meta_alfabetizacao_uf",
         "brasil": "meta_alfabetizacao_brasil",
     }
+
+    # Mapeamento de chaves negociais por nível para pegar o snapshot mais recente de metas 
+    target_keys = { 
+        "municipio": ["id_municipio", "ano", "rede"], 
+        "uf": ["sigla_uf", "ano", "rede"], 
+        "brasil": ["ano", "rede"] 
+    }
+
     try:
-        normalized_targets = {
-            level: normalize_official_targets(
-                tables[source_name],
-                geo_level=level,
-                source_entity=source_name,
-                source_manifest=bronze_manifest.get("manifest_s3_uri", ""),
-                shared_across_series_confirmed=(TARGETS_SHARED_ACROSS_SERIES_CONFIRMED),
+        targets_cleaned = {}
+        for level, source_name in target_sources.items():
+            df_raw = tables[source_name]
+            
+            # 1. Deduplica mantendo o registro mais recente (_ingested_at / ano)
+            valid_keys = [key for key in target_keys[level] if key in df_raw.columns]
+            order_cols = ["ano", "_ingested_at"] if "_ingested_at" in df_raw.columns else ["ano"]
+            
+            df_dedup = deduplicate_by_window(
+                df=df_raw,
+                key_columns=valid_keys,
+                order_by_cols=order_cols,
+                ascending=False,
             )
-            for level, source_name in target_sources.items()
-        }
+            
+            # 2. Remove metadados exclusivos da Bronze após a deduplicação
+            df_clean = _drop_bronze_metadata(df_dedup)
+            
+            # 3. Adiciona origem e carimbo de data/hora Silver
+            df_clean = df_clean.withColumn("_source", F.lit(SOURCE_DATA))
+            targets_cleaned[level] = df_clean.withColumn("_processed_silver_at", F.current_timestamp())
+
     except ValueError as error:
         quality_report_key = (
             f"auditoria/silver/ingestion_date={ingestion_date}/run_id={run_id}/"
@@ -652,7 +714,7 @@ else:
         persist_quality_report(s3_client, S3_BUCKET, quality_report_key, report)
         raise
     target_counts = {
-        level: dataframe.count() for level, dataframe in normalized_targets.items()
+        level: dataframe.count() for level, dataframe in targets_cleaned.items()
     }
 
     match_passed = match_ratio >= JOIN_THRESHOLD
@@ -700,7 +762,7 @@ else:
     quality_report_uri = f"s3://{S3_BUCKET}/{quality_report_key}"
 
     _persist_curated_dataset(df_joined)
-    _persist_official_targets(normalized_targets)
+    _persist_official_targets(targets_cleaned)
     _save_silver_manifest(
         metrics,
         match_ratio,
