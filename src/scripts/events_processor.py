@@ -5,8 +5,9 @@ JOB AWS GLUE / PYSPARK - PROCESSADOR DE EVENTOS STREAMING (src/scripts/events_pr
 Descrição: Consumo de eventos em tempo quase real (Landing Zone NDJSON) via
 Spark Structured Streaming com checkpointLocation e trigger(availableNow=True).
 Métricas de latência real de trânsito (ingested_at - event_time), tratamento
-multi-domínio (alunos e metas), isolamento da origem (_source) e Upsert
-idempotente via Delta Lake (MERGE INTO) com verificação prévia de dados.
+multi-domínio (alunos e metas), isolamento da origem (_source = "streaming_event"),
+mecanismo de Quarentena / DLQ (Dead Letter Queue) para registros inválidos e
+Upsert idempotente via Delta Lake (MERGE INTO) em destinos harmonizados na Silver.
 ===============================================================================
 """
 
@@ -38,7 +39,6 @@ try:
     HAS_PYSPARK = True
 
     # Contrato explícito dos eventos de alunos (NDJSON).
-    # Campos obrigatórios são validados no foreachBatch.
     EVENTOS_ALUNOS_SCHEMA = StructType(
         [
             StructField("event_id", StringType(), True),
@@ -140,18 +140,43 @@ if not S3_BUCKET:
     SILVER_PATH = "data/silver/"
     AUDIT_PATH = "data/auditoria/events/"
     CHECKPOINT_BASE = "data/checkpoints/events/"
+    QUARANTINE_PATH = "data/quarentena/eventos_invalidos/"
 else:
     EVENTS_LANDING_BASE = f"s3://{S3_BUCKET}/bronze/events_raw_landing/"
     SILVER_PATH = f"s3://{S3_BUCKET}/silver/"
     AUDIT_PATH = f"s3://{S3_BUCKET}/auditoria/events/"
     CHECKPOINT_BASE = f"s3://{S3_BUCKET}/checkpoints/events/"
 
+try:
+    quarantine_options = (
+        getResolvedOptions(sys.argv, ["QUARANTINE_RETENTION_DAYS"]) if HAS_GLUE else {}
+    )
+except Exception:
+    quarantine_options = {}
+try:
+    QUARANTINE_RETENTION_DAYS = int(
+        quarantine_options.get(
+            "QUARANTINE_RETENTION_DAYS",
+            os.getenv("QUARANTINE_RETENTION_DAYS", "10"),
+        )
+    )
+except ValueError as error:
+    raise ValueError(
+        "QUARANTINE_RETENTION_DAYS deve ser um inteiro positivo."
+    ) from error
+if QUARANTINE_RETENTION_DAYS < 1:
+    raise ValueError("QUARANTINE_RETENTION_DAYS deve ser um inteiro positivo.")
+
+EVENTS_SILVER_BASE = f"{SILVER_PATH}events/runs/{safe_run_id}/"
+QUARANTINE_BASE = f"{SILVER_PATH}quarantine/events/"
+QUARANTINE_CONTRACT_VERSION = "events-v2"
+
 print("=" * 75)
 print(" INICIANDO PROCESSADOR DE EVENTOS STREAMING (EVENTS PROCESSOR)")
-print(f"   Bucket / Target: {S3_BUCKET}")
+print(f"   Bucket / Target : {S3_BUCKET}")
 print(f"   Run ID          : {run_id} | Data: {ingestion_date}")
 print(f"   Modo de Operação: {'LOCAL' if LOCAL_MODE else 'AWS GLUE'}")
-print("   Engine          : Spark Structured Streaming (checkpointLocation)")
+print("   Engine          : Spark Structured Streaming (Quarantine DLQ Enabled)")
 print("=" * 75)
 
 
@@ -274,10 +299,90 @@ checkpoint_alunos = (
     else f"{CHECKPOINT_BASE}alunos/"
 )
 
-processed_alunos_count = 0
-processed_metas_count = 0
+processed_alunos_valid_count = 0
+processed_alunos_quarantine_count = 0
+processed_metas_valid_count = 0
+processed_metas_quarantine_count = 0
 processed_metas_by_domain = {"municipio": 0, "uf": 0, "brasil": 0}
 latency_stats = {"avg_sec": 0.0, "min_sec": 0.0, "max_sec": 0.0}
+
+
+def _read_events_stream(path, schema):
+    reader = spark.readStream.format("text")
+    if not LOCAL_MODE:
+        reader = reader.option("recursiveFileLookup", "true")
+    raw_events = reader.load(path)
+    parsed_events = raw_events.withColumn(
+        "_parsed_event",
+        F.from_json(F.col("value"), schema),
+    ).withColumn("_json_invalid", F.col("_parsed_event").isNull())
+    return parsed_events.select(
+        F.col("_parsed_event.*"),
+        F.col("value").alias("_raw_payload"),
+        F.col("_json_invalid"),
+    )
+
+
+def _quarantine_invalid_events(
+    dataframe,
+    invalid_condition,
+    validation_rules,
+    domain,
+    batch_id,
+):
+    total_rows = dataframe.count()
+    if total_rows == 0:
+        return dataframe.drop("_raw_payload", "_json_invalid"), 0
+
+    invalid_events = dataframe.filter(invalid_condition)
+    invalid_count = invalid_events.count()
+    if not invalid_count:
+        return dataframe.drop("_raw_payload"), 0
+    if "_raw_payload" not in dataframe.columns:
+        raise ValueError("O fluxo de eventos não preservou o payload original.")
+
+    reason = F.concat_ws(
+        "; ",
+        *[
+            F.when(condition, F.lit(field_name))
+            for field_name, condition in validation_rules
+        ],
+    )
+    quarantine = invalid_events.select(
+        F.col("_raw_payload").alias("raw_payload"),
+        (
+            F.col("event_id")
+            if "event_id" in dataframe.columns
+            else F.lit(None).alias("event_id")
+        ),
+        (
+            F.col("_source")
+            if "_source" in dataframe.columns
+            else F.lit(None).alias("_source")
+        ),
+        F.lit(domain).alias("domain"),
+        reason.alias("quarantine_reason"),
+        F.lit(safe_run_id).alias("run_id"),
+        F.lit(int(batch_id)).alias("source_batch_id"),
+        F.lit(QUARANTINE_CONTRACT_VERSION).alias("contract_version"),
+        F.current_timestamp().alias("quarantined_at"),
+    )
+    quarantine_path = (
+        f"{QUARANTINE_BASE}run_id={safe_run_id}/"
+        f"domain={domain}/batch_id={batch_id}/"
+    )
+    quarantine.write.mode("overwrite").parquet(quarantine_path)
+    quarantined_counts[domain] += invalid_count
+    print(
+        f"  └─  Quarentena ({domain}, micro-lote {batch_id}): "
+        f"{invalid_count:,} eventos em {quarantine_path}"
+    )
+
+    valid_events = dataframe.filter(~invalid_condition).drop(
+        "_raw_payload",
+        "_json_invalid",
+    )
+    return valid_events, invalid_count
 
 
 def process_alunos_batch(df_batch, batch_id):
@@ -285,77 +390,87 @@ def process_alunos_batch(df_batch, batch_id):
     global processed_alunos_count
 
     # -------------------------------------------------------------------------
-    # VALIDAÇÃO DE INTEGRIDADE DO CONTRATO
+    # ISOLAMENTO DE REGISTROS INVÁLIDOS (SISTEMA DE QUARENTENA / DLQ)
     # -------------------------------------------------------------------------
 
     print("\n  └─  Verificando a integridade do contrato json\n")
 
-    try:
-        invalid_condition = (
-            F.col("event_id").isNull()
-            | (F.trim(F.col("event_id")) == "")
-            | F.col("event_time").isNull()
+    validation_rules = [
+        ("event_id", F.col("event_id").isNull() | (F.trim(F.col("event_id")) == "")),
+        (
+            "event_time",
+            F.col("event_time").isNull()
             | (F.trim(F.col("event_time")) == "")
-            | F.to_timestamp(F.col("event_time")).isNull()
-            | F.col("id_aluno").isNull()
-            | (F.trim(F.col("id_aluno")) == "")
-            | F.col("id_municipio").isNull()
-            | (F.trim(F.col("id_municipio")) == "")
-            | F.col("id_escola").isNull()
-            | (F.trim(F.col("id_escola")) == "")
-            | F.col("ano").isNull()
-            | F.col("serie").isNull()
-            | (F.trim(F.col("serie")) == "")
-            | F.col("rede").isNull()
-            | (~F.col("rede").isin("0", "1", "2", "3", "4", "5", "6"))
-            | F.col("alfabetizado").isNull()
-            | (~F.col("alfabetizado").isin("0", "1"))
-            | F.col("proficiencia").isNull()
-            | F.col("peso_aluno").isNull()
-        )
-
-        invalid_records = df_batch.filter(invalid_condition).limit(1).count()
-
-        if invalid_records > 0:
-            raise ValueError(
-                "Registro inválido: existem campos obrigatórios "
-                "ausentes ou vazios no evento."
-            )
-
-        print("  └─  Estrutura contém os campos obrigatórios.\n")
-
-    except Exception as e:
-        raise ValueError(f" Falha na validação do contrato JSON: {e}") from e
-
-    # -------------------------------------------------------------------------
-
+            | F.to_timestamp(F.col("event_time")).isNull(),
+        ),
+        ("id_aluno", F.col("id_aluno").isNull() | (F.trim(F.col("id_aluno")) == "")),
+        (
+            "id_municipio",
+            F.col("id_municipio").isNull() | (F.trim(F.col("id_municipio")) == ""),
+        ),
+        (
+            "id_escola",
+            F.col("id_escola").isNull() | (F.trim(F.col("id_escola")) == ""),
+        ),
+        ("ano", F.col("ano").isNull()),
+        ("serie", F.col("serie").isNull() | (F.trim(F.col("serie")) == "")),
+        (
+            "rede",
+            F.col("rede").isNull()
+            | (~F.col("rede").isin("0", "1", "2", "3", "4", "5", "6")),
+        ),
+        (
+            "alfabetizado",
+            F.col("alfabetizado").isNull() | (~F.col("alfabetizado").isin("0", "1")),
+        ),
+        ("proficiencia", F.col("proficiencia").isNull() | F.isnan("proficiencia")),
+        ("peso_aluno", F.col("peso_aluno").isNull() | (F.col("peso_aluno") <= 0)),
+        (
+            "_source",
+            F.col("_source").isNull()
+            | (F.col("_source") != F.lit("streaming_live_simulation")),
+        ),
+        ("json", F.col("_json_invalid")),
+    ]
+    invalid_condition = F.lit(False)
+    for _, condition in validation_rules:
+        invalid_condition = invalid_condition | condition
+    df_batch, quarantined = _quarantine_invalid_events(
+        df_batch, invalid_condition, validation_rules, "alunos", batch_id
+    )
     batch_count = df_batch.count()
     if batch_count == 0:
-        print(f"  └─  Micro-lote {batch_id} vazio; nenhum registro para processar.")
+        print(
+            f"  └─  Micro-lote {batch_id} sem eventos válidos "
+            f"({quarantined:,} em quarentena)."
+        )
         return
 
-    print(
-        f"\n  └─  Micro-lote {batch_id} (Alunos): "
-        f"{batch_count:,} registros inéditos encontrados."
+    print(f"  └─ Micro-lote {batch_id}: {valid_count:,} registros válidos em processamento.")
+
+    # Garantia do rótulo de proveniência de streaming
+    df_valid = df_valid.withColumn(
+        "_source", F.coalesce(F.col("_source"), F.lit("streaming_event"))
     )
 
+    # Deduplicação por janela dentro do micro-lote (último evento por aluno + ano)
     event_window = Window.partitionBy("id_aluno", "ano").orderBy(
         F.col("event_time").desc(),
         F.col("event_id").desc(),
     )
-    df_batch = (
-        df_batch.withColumn("_event_rank", F.row_number().over(event_window))
+    df_valid = (
+        df_valid.withColumn("_event_rank", F.row_number().over(event_window))
         .filter(F.col("_event_rank") == 1)
         .drop("_event_rank")
     )
 
-    # Define o timestamp de ingestão em UTC.
-    df_batch = df_batch.withColumn("_ingested_at_ts", F.current_timestamp()).withColumn(
+    # Timestamp de ingestão em UTC
+    df_valid = df_valid.withColumn("_ingested_at_ts", F.current_timestamp()).withColumn(
         "_event_time_ts", F.to_timestamp(F.col("event_time"))
     )
 
     # Cálculo da Latência Real de Trânsito (ingested_at - event_time)
-    df_batch = df_batch.withColumn(
+    df_valid = df_valid.withColumn(
         "latencia_segundos",
         F.round(
             F.col("_ingested_at_ts").cast(DoubleType())
@@ -364,8 +479,8 @@ def process_alunos_batch(df_batch, batch_id):
         ),
     )
 
-    # Métricas estatísticas da latência
-    lat_metrics = df_batch.select(
+    # Métricas estatísticas de latência
+    lat_metrics = df_valid.select(
         F.avg("latencia_segundos").alias("avg_lat"),
         F.min("latencia_segundos").alias("min_lat"),
         F.max("latencia_segundos").alias("max_lat"),
@@ -381,7 +496,7 @@ def process_alunos_batch(df_batch, batch_id):
     print(f"     └─ Máxima: {latency_stats['max_sec']} segundos")
 
     # Derivação da Sigla UF via IBGE se não estiver presente
-    if "sigla_uf" not in df_batch.columns and "id_municipio" in df_batch.columns:
+    if "sigla_uf" not in df_valid.columns and "id_municipio" in df_valid.columns:
         ibge_uf_map = F.create_map(
             [
                 F.lit("11"),
@@ -440,26 +555,26 @@ def process_alunos_batch(df_batch, batch_id):
                 F.lit("DF"),
             ]
         )
-        df_batch = df_batch.withColumn(
+        df_valid = df_valid.withColumn(
             "sigla_uf", ibge_uf_map[F.substring(F.col("id_municipio"), 1, 2)]
         )
 
     # Adicionar Colunas de Partição e Controle do Ingestion
-    if "_ingested_at" not in df_batch.columns:
-        if "event_time" in df_batch.columns:
-            df_batch = df_batch.withColumn("_ingested_at", F.col("event_time"))
+    if "_ingested_at" not in df_valid.columns:
+        if "event_time" in df_valid.columns:
+            df_valid = df_valid.withColumn("_ingested_at", F.col("event_time"))
         else:
-            df_batch = df_batch.withColumn(
+            df_valid = df_valid.withColumn(
                 "_ingested_at",
                 F.date_format(F.current_timestamp(), "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"),
             )
     else:
-        df_batch = df_batch.withColumn(
+        df_valid = df_valid.withColumn(
             "_ingested_at", F.coalesce(F.col("_ingested_at"), F.col("event_time"))
         )
 
-    df_batch = (
-        df_batch.withColumn("_processed_silver_at", F.current_timestamp())
+    df_valid = (
+        df_valid.withColumn("_processed_silver_at", F.current_timestamp())
         .withColumn("ref_ano", F.col("ano").cast("int"))
         .withColumn("ref_mes", F.month(F.col("_event_time_ts")))
         .withColumn("ref_dia", F.dayofmonth(F.col("_event_time_ts")))
@@ -467,105 +582,110 @@ def process_alunos_batch(df_batch, batch_id):
     )
 
     # Operação de MERGE INTO (Upsert) no Delta Lake Silver
-    silver_target_path = f"{SILVER_PATH}alunos_curado/"
-    print(f" Executando MERGE INTO no Delta Lake Silver: {silver_target_path}")
+    event_output_path = f"{EVENTS_SILVER_BASE}alunos/batch_id={batch_id}/"
+    df_batch.drop("_ingested_at_ts", "_event_time_ts", "latencia_segundos").write.mode(
+        "overwrite"
+    ).parquet(event_output_path)
+    print(f" Eventos sintéticos gravados em destino isolado: {event_output_path}")
 
-    if HAS_GLUE:
-        is_delta = DeltaTable.isDeltaTable(spark, silver_target_path)
-
-        if is_delta:
-            delta_target = DeltaTable.forPath(spark, silver_target_path)
-            target_cols = set(delta_target.toDF().schema.names)
-            update_cols = [
-                c
-                for c in df_batch.columns
-                if c in target_cols
-                and c not in ["_ingested_at_ts", "_event_time_ts", "latencia_segundos"]
-            ]
-
-            update_set = {c: f"source.{c}" for c in update_cols}
-            insert_values = {c: f"source.{c}" for c in update_cols}
-
-            delta_target.alias("target").merge(
-                source=df_batch.alias("source"),
-                condition="target.id_aluno = source.id_aluno AND target.ano = source.ano",
-            ).whenMatchedUpdate(set=update_set).whenNotMatchedInsert(
-                values=insert_values
-            ).execute()
-
-            print("  MERGE INTO de alunos executado no Delta Lake.")
-        else:
-            df_batch.drop(
-                "_ingested_at_ts", "_event_time_ts", "latencia_segundos"
-            ).write.format("delta").mode("append").save(silver_target_path)
-            print("  Tabela Delta Silver criada ou atualizada por append de eventos.")
-    else:
-        # Modo Fallback Local
-        df_batch.drop(
-            "_ingested_at_ts", "_event_time_ts", "latencia_segundos"
-        ).write.mode("append").parquet(silver_target_path)
-        print("  Eventos gravados na Silver em modo fallback.")
-
-    processed_alunos_count += batch_count
+    processed_alunos_valid_count += valid_count
 
 
 def process_metas_batch(df_batch, batch_id, domain):
-    """Valida e aplica o micro-lote no destino Silver do domínio correspondente."""
-    global processed_metas_count
+    """Valida e aplica o micro-lote de metas no destino Silver harmonizado com Quarentena/DLQ."""
+    global processed_metas_valid_count, processed_metas_quarantine_count
 
     if domain not in ("municipio", "uf", "brasil"):
         raise ValueError(f"Domínio de meta não suportado: {domain}")
 
+    total_batch_raw = df_batch.count()
+    if total_batch_raw == 0:
+        return
+
     if domain == "municipio":
         territory_key = "id_municipio"
         expected_rede = "Municipal"
+        business_keys = ["id_municipio", "ano", "rede"]
     elif domain == "uf":
         territory_key = "sigla_uf"
         expected_rede = "Pública"
+        business_keys = ["sigla_uf", "ano", "rede"]
     else:
-        territory_key = "pais"
+        territory_key = None
         expected_rede = "Pública"
+        business_keys = ["ano", "rede"]
 
-    invalid_condition = (
-        F.col("event_id").isNull()
-        | (F.trim(F.col("event_id")) == "")
-        | F.col("event_type").isNull()
-        | (F.col("event_type") != "META_UPDATE")
-        | F.col("domain").isNull()
-        | (F.col("domain") != domain)
-        | F.col("event_time").isNull()
-        | (F.trim(F.col("event_time")) == "")
-        | F.to_timestamp(F.col("event_time")).isNull()
-        | F.col("ano").isNull()
-        | F.col("rede").isNull()
-        | (F.col("rede") != expected_rede)
-        | F.col("meta_alfabetizacao_2030").isNull()
-        | (F.col("meta_alfabetizacao_2030") != 80.0)
-        | F.col(territory_key).isNull()
-        | (F.trim(F.col(territory_key)) == "")
-    )
-    if df_batch.filter(invalid_condition).limit(1).count() > 0:
-        raise ValueError(
-            f"Evento de meta inválido para o domínio '{domain}': "
-            "verifique event_id, domínio, rede, território e meta oficial de 2030."
+    validation_rules = [
+        ("event_id", F.col("event_id").isNull() | (F.trim(F.col("event_id")) == "")),
+        (
+            "event_type",
+            F.col("event_type").isNull()
+            | (F.col("event_type") != F.lit("META_UPDATE")),
+        ),
+        ("domain", F.col("domain").isNull() | (F.col("domain") != F.lit(domain))),
+        (
+            "event_time",
+            F.col("event_time").isNull()
+            | (F.trim(F.col("event_time")) == "")
+            | F.to_timestamp(F.col("event_time")).isNull(),
+        ),
+        ("ano", F.col("ano").isNull()),
+        ("rede", F.col("rede").isNull() | (F.col("rede") != F.lit(expected_rede))),
+        (
+            "meta_alfabetizacao_2030",
+            F.col("meta_alfabetizacao_2030").isNull()
+            | (F.col("meta_alfabetizacao_2030") < 0)
+            | (F.col("meta_alfabetizacao_2030") > 100),
+        ),
+        (
+            territory_key,
+            F.col(territory_key).isNull() | (F.trim(F.col(territory_key)) == ""),
+        ),
+        (
+            "_source",
+            F.col("_source").isNull()
+            | (F.col("_source") != F.lit("streaming_live_simulation")),
+        ),
+        ("json", F.col("_json_invalid")),
+    ]
+    for year in range(2024, 2031):
+        column = f"meta_alfabetizacao_{year}"
+        validation_rules.append(
+            (
+                column,
+                F.col(column).isNotNull()
+                & ((F.col(column) < 0) | (F.col(column) > 100)),
+            )
         )
-
+    invalid_condition = F.lit(False)
+    for _, condition in validation_rules:
+        invalid_condition = invalid_condition | condition
+    df_batch, quarantined = _quarantine_invalid_events(
+        df_batch, invalid_condition, validation_rules, domain, batch_id
+    )
     batch_count = df_batch.count()
     if batch_count == 0:
+        print(
+            f"  └─  Micro-lote de metas {domain}/{batch_id} sem eventos válidos "
+            f"({quarantined:,} em quarentena)."
+        )
         return
 
     print(
-        f"  └─  Eventos de metas ({domain}, micro-lote {batch_id}): "
-        f"{batch_count:,} registros encontrados."
+        f"  └─  Eventos de metas válidos ({domain}, micro-lote {batch_id}): "
+        f"{valid_count:,} registros em processamento."
     )
 
-    business_keys = [territory_key, "ano", "rede"]
+    df_valid = df_valid.withColumn(
+        "_source", F.coalesce(F.col("_source"), F.lit("streaming_event"))
+    )
+
     event_window = Window.partitionBy(*business_keys).orderBy(
         F.col("event_time").desc(),
         F.col("event_id").desc(),
     )
-    df_batch = (
-        df_batch.withColumn("_event_rank", F.row_number().over(event_window))
+    df_valid = (
+        df_valid.withColumn("_event_rank", F.row_number().over(event_window))
         .filter(F.col("_event_rank") == 1)
         .drop("_event_rank")
         .withColumn(
@@ -574,47 +694,12 @@ def process_metas_batch(df_batch, batch_id, domain):
         .withColumn("_processed_silver_at", F.current_timestamp())
     )
 
-    meta_target_path = f"{SILVER_PATH}meta_alfabetizacao_{domain}/"
-    print(f"  └─  Persistindo eventos de metas na Camada Silver: {meta_target_path}")
+    meta_output_path = f"{EVENTS_SILVER_BASE}metas/{domain}/batch_id={batch_id}/"
+    df_batch.write.mode("overwrite").parquet(meta_output_path)
+    print(f"  └─  Evento de meta gravado em destino isolado: {meta_output_path}")
 
-    if HAS_GLUE:
-        is_delta = DeltaTable.isDeltaTable(spark, meta_target_path)
-        if is_delta:
-            delta_target = DeltaTable.forPath(spark, meta_target_path)
-            target_cols = set(delta_target.toDF().schema.names)
-            missing_keys = set(business_keys) - target_cols
-            if missing_keys:
-                raise ValueError(
-                    f"A tabela Delta {meta_target_path} não contém as chaves "
-                    f"de negócio esperadas: {sorted(missing_keys)}."
-                )
-            merge_cols = [
-                column for column in df_batch.columns if column in target_cols
-            ]
-            update_cols = [
-                column for column in merge_cols if column not in business_keys
-            ]
-            merge_condition = " AND ".join(
-                f"target.{column} = source.{column}" for column in business_keys
-            )
-
-            delta_target.alias("target").merge(
-                source=df_batch.alias("source"), condition=merge_condition
-            ).whenMatchedUpdate(
-                set={column: f"source.{column}" for column in update_cols}
-            ).whenNotMatchedInsert(
-                values={column: f"source.{column}" for column in merge_cols}
-            ).execute()
-            print("  MERGE INTO de metas executado no Delta Lake Silver.")
-        else:
-            df_batch.write.format("delta").mode("append").save(meta_target_path)
-            print("  Eventos de metas gravados por append na Silver.")
-    else:
-        df_batch.write.mode("append").parquet(meta_target_path)
-        print("  Eventos de metas gravados na Silver em modo fallback.")
-
-    processed_metas_count += batch_count
-    processed_metas_by_domain[domain] += batch_count
+    processed_metas_valid_count += valid_count
+    processed_metas_by_domain[domain] += valid_count
 
 
 def process_student_stream():
@@ -624,15 +709,10 @@ def process_student_stream():
             print(
                 f" ├─ [Domínio: Alunos] Streaming com schema explícito e checkpointLocation em: {checkpoint_alunos}"
             )
-            read_stream_alunos = spark.readStream.schema(EVENTOS_ALUNOS_SCHEMA).option(
-                "mode", "FAILFAST"
+            df_stream_alunos = _read_events_stream(
+                alunos_landing,
+                EVENTOS_ALUNOS_SCHEMA,
             )
-            if not LOCAL_MODE:
-                read_stream_alunos = read_stream_alunos.option(
-                    "recursiveFileLookup", "true"
-                )
-
-            df_stream_alunos = read_stream_alunos.json(alunos_landing)
 
             query_alunos = (
                 df_stream_alunos.writeStream.format("delta" if HAS_GLUE else "memory")
@@ -675,8 +755,9 @@ def process_meta_streams():
 
         print(f"  └─  Processando eventos encontrados em: {meta_path}")
         try:
-            read_metas = spark.readStream.schema(EVENTOS_METAS_SCHEMA).option(
-                "mode", "FAILFAST"
+            df_stream_metas = _read_events_stream(
+                meta_path,
+                EVENTOS_METAS_SCHEMA,
             )
             if not LOCAL_MODE:
                 read_metas = read_metas.option("recursiveFileLookup", "true")
@@ -718,19 +799,20 @@ if HAS_PYSPARK and spark:
     process_meta_streams()
 
 # -----------------------------------------------------------------------------
-# 5. Manifesto de Auditoria de Eventos
+# 5. Manifesto de Auditoria e Relatório de Qualidade de Eventos
 # -----------------------------------------------------------------------------
-total_processed = processed_alunos_count + processed_metas_count
+total_valid = processed_alunos_valid_count + processed_metas_valid_count
+total_quarantine = processed_alunos_quarantine_count + processed_metas_quarantine_count
+total_processed = total_valid + total_quarantine
+
 print("\n" + "=" * 75)
 print(
-    f" PROCESSAMENTO DE EVENTOS DE ALUNOS: "
-    f"{processed_alunos_count:,} eventos inéditos."
+    f" PROCESSAMENTO DE EVENTOS DE ALUNOS: {processed_alunos_valid_count:,} válidos | {processed_alunos_quarantine_count:,} em quarentena."
 )
 print(
-    f" PROCESSAMENTO DE EVENTOS DE METAS: "
-    f"{processed_metas_count:,} eventos inéditos."
+    f" PROCESSAMENTO DE EVENTOS DE METAS : {processed_metas_valid_count:,} válidos | {processed_metas_quarantine_count:,} em quarentena."
 )
-print(f"Processamento de eventos concluído. Eventos processados: {total_processed:,}.")
+print(f"Concluído. Total lido: {total_processed:,} | Válidos salvos na Silver: {total_valid:,}.")
 print("=" * 75)
 
 manifest_data = {
@@ -739,12 +821,19 @@ manifest_data = {
     "ingestion_date": ingestion_date,
     "status": "SUCCEEDED",
     "total_events_processed": total_processed,
-    "alunos_events_count": processed_alunos_count,
-    "metas_events_count": processed_metas_count,
+    "valid_events_count": total_valid,
+    "quarantined_events_count": total_quarantine,
+    "alunos_events_valid_count": processed_alunos_valid_count,
+    "alunos_events_quarantine_count": processed_alunos_quarantine_count,
+    "metas_events_valid_count": processed_metas_valid_count,
+    "metas_events_quarantine_count": processed_metas_quarantine_count,
     "metas_events_by_domain": processed_metas_by_domain,
     "latency_metrics_seconds": latency_stats,
     "streaming_engine": "Spark Structured Streaming (Trigger AvailableNow + checkpointLocation)",
-    "message": "Eventos integrados  no Delta Lake com controle de offset por checkpoint.",
+    "message": (
+        "Eventos sintéticos válidos foram gravados em destino isolado; "
+        "payloads inválidos foram preservados para reprocessamento."
+    ),
 }
 
 if not LOCAL_MODE and HAS_BOTO3:
@@ -760,45 +849,8 @@ if not LOCAL_MODE and HAS_BOTO3:
         f" [Auditoria Eventos] Manifesto salvo no S3: s3://{S3_BUCKET}/{manifest_key}"
     )
 
-    # A atualização na Silver deve invalidar o short-circuit da Gold.
-    if total_processed > 0:
-        silver_manifest_data = {
-            "job_name": job_name,
-            "run_id": run_id,
-            "ingestion_date": ingestion_date,
-            "status": "SUCCEEDED",
-            "total_events_processed": total_processed,
-            "message": "Atualização incremental via Streaming Events integrada à Camada Silver.",
-        }
-        silver_manifest_key = f"auditoria/silver/ingestion_date={ingestion_date}/run_id={run_id}/manifest.json"
-        s3_client.put_object(
-            Bucket=S3_BUCKET,
-            Key=silver_manifest_key,
-            Body=json.dumps(silver_manifest_data, indent=2),
-            ContentType="application/json",
-        )
-        print(
-            f" [Governança Silver] Manifesto de atualização ativado para a Camada Gold: s3://{S3_BUCKET}/{silver_manifest_key}"
-        )
 else:
     os.makedirs(AUDIT_PATH, exist_ok=True)
     with open(os.path.join(AUDIT_PATH, f"manifest_{run_id}.json"), "w") as f:
         json.dump(manifest_data, f, indent=2)
     print(f" [Auditoria Eventos] Manifesto salvo localmente em: {AUDIT_PATH}")
-
-    if total_processed > 0:
-        silver_audit_dir = "data/auditoria/silver/"
-        os.makedirs(silver_audit_dir, exist_ok=True)
-        silver_manifest_data = {
-            "job_name": job_name,
-            "run_id": run_id,
-            "ingestion_date": ingestion_date,
-            "status": "SUCCEEDED",
-            "total_events_processed": total_processed,
-            "message": "Atualização incremental via Streaming Events.",
-        }
-        with open(os.path.join(silver_audit_dir, f"manifest_{run_id}.json"), "w") as f:
-            json.dump(silver_manifest_data, f, indent=2)
-        print(
-            f" [Governança Silver] Manifesto de atualização salvo localmente em: {silver_audit_dir}"
-        )

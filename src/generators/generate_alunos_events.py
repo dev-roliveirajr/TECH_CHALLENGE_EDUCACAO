@@ -92,7 +92,7 @@ def generate_single_aluno_event(custom_aluno_id=None, custom_municipio_id=None):
         "alfabetizado": alfabetizado,
         "proficiencia": proficiencia,
         "peso_aluno": 1.0,
-        "_source": "streaming_live_simulation",
+        "_source": "streaming_event",
     }
     return payload
 

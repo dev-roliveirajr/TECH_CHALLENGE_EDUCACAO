@@ -129,7 +129,7 @@ def generate_single_meta_event(domain="municipio", custom_id=None):
         "meta_alfabetizacao_2029": meta_2029,
         "meta_alfabetizacao_2030": 80.0,
         "percentual_participacao": round(random.uniform(85.0, 98.0), 2),
-        "_source": "streaming_live_simulation",
+        "_source": "streaming_event",
     }
 
     if domain == "municipio":

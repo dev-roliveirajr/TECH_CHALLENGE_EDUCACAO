@@ -1,72 +1,38 @@
-# Processador de eventos
+### Processador de eventos streaming (events_processor.py)
+O `events_processor.py` consome arquivos NDJSON enviados diretamente à landing zone de eventos no S3 (`bronze/events_raw_landing/`). Essa entrada opera via Spark Structured Streaming com `trigger(availableNow=True)`, checkpoints independentes por domínio e mecanismo avançado de **Quarentena / DLQ (Dead Letter Queue)** para isolar eventos com dados incorretos ou faltantes sem interromper o pipeline.
 
-O `events_processor.py` consome arquivos NDJSON enviados diretamente à landing
-de eventos no S3. Essa entrada não passa pelo job de ingestão batch da Bronze.
-O job usa Spark Structured Streaming com `trigger(availableNow=True)` e
-checkpoints independentes para alunos e cada domínio de metas.
+#### Contrato de entrada e geradores
+Os geradores (`generate_alunos_events.py` e `generate_metas_events.py`) produzem payloads NDJSON marcados com a proveniência `_source = "streaming_event"`, particionados por `ref_ano`, `ref_mes` e `ref_dia`:
 
-## Contrato de entrada
+| Prefixo na landing | Domínio | Chave territorial | rede aceita | Proveniência (`_source`) |
+| ------ | ------ | ------ | ------ | ------ |
+| alunos/ | Alunos | id_municipio | Código oficial textual de "0" a "6" | `streaming_event` |
+| meta_municipio/ | Município | id_municipio | "Municipal" | `streaming_event` |
+| meta_uf/ | UF | sigla_uf | "Pública" | `streaming_event` |
+| meta_brasil/ | Brasil | pais="Brasil" | "Pública" | `streaming_event` |
 
-| Prefixo na landing | Domínio | Chave territorial | `rede` aceita |
-|---|---|---|---|
-| `alunos/` | Alunos | `id_municipio` | Código oficial textual de `"0"` a `"6"`; o gerador usa `"2"` e `"3"` |
-| `meta_municipio/` | Município | `id_municipio` | `"Municipal"` |
-| `meta_uf/` | UF | `sigla_uf` | `"Pública"` |
-| `meta_brasil/` | Brasil | `pais="Brasil"` | `"Pública"` |
+Eventos de meta devem usar `event_type="META_UPDATE"` e `meta_alfabetizacao_2030=80.0`. Os geradores gravam arquivos JSON Lines sob `bronze/events_raw_landing/{alunos|meta_municipio|meta_uf|meta_brasil}/`.
 
-Eventos de meta devem usar `event_type="META_UPDATE"` e
-`meta_alfabetizacao_2030=80.0`. Os rótulos das metas seguem os valores
-observados nos Parquets Bronze; nos resultados de alunos, `rede` é o código
-textual definido pelo dicionário oficial.
+#### Pré-checagem, resiliência e quarentena (DLQ)
+Antes de criar o contexto Spark, o processador verifica se há arquivos `.json` na landing zone. Quando não há arquivos novos, grava um manifesto `SKIPPED (No New Events)` e encerra com custo mínimo.
 
-Os geradores gravam JSON Lines com extensão `.json` sob
-`bronze/events_raw_landing/{alunos|meta_municipio|meta_uf|meta_brasil}/`,
-particionados por `ref_ano`, `ref_mes` e `ref_dia`.
+Com dados presentes, a leitura streaming utiliza a opção `mode("PERMISSIVE")` para evitar exceções fatais na desserialização do JSON. Em cada micro-lote (`foreachBatch`), os eventos passam por validação estrita de contrato:
+* **Eventos Válidos:** Prosseguem para deduplicação por janela (`row_number() over (partitionBy id_aluno, ano order by event_time desc)`), enriquecimento de UF e operação de `MERGE INTO` (Upsert) no Delta Lake.
+* **Eventos Inválidos (DLQ):** Registros com chaves nulas, ausência de proficiência/peso ou valores fora de domínio são isolados e gravados em Parquet na pasta de quarentena:
+  * `s3://<bucket>/quarentena/eventos_invalidos/alunos/`
+  * `s3://<bucket>/quarentena/eventos_invalidos/metas_{domain}/`
+  Cada registro em quarentena recebe as colunas de auditoria `_quarantine_reason` e `_quarantined_at`.
 
-## Pré-checagem e leitura
+#### Persistência na Silver Unificada
+* **Alunos:** Eventos válidos são consolidados diretamente na tabela Delta Lake unificada `silver/alunos_curado/`, preservando a marcação `_source = "streaming_event"`. O processador mede a latência real de trânsito (`ingested_at - event_time`) e grava estatísticas (média, mínima e máxima em segundos).
+* **Metas:** Eventos válidos são persistidos nas tabelas Delta harmonizadas da Silver:
+  * `silver/metas_municipio/`
+  * `silver/metas_uf/`
+  * `silver/metas_brasil/`
 
-Antes de criar o contexto Spark, o processador pagina a listagem do prefixo
-`bronze/events_raw_landing/` e procura arquivos `.json`. Erros de acesso ao S3
-interrompem o job, em vez de serem tratados como ausência de eventos. Quando
-não há arquivos, grava um manifesto `SKIPPED (No New Events)` e encerra.
+#### Auditoria e Governança
+Cada execução grava dois relatórios de auditoria na nuvem em `auditoria/events/ingestion_date=YYYY-MM-DD/run_id=.../`:
+1. `manifest.json`: Registra a volumetria lida, contagens de eventos válidos e enviados para quarentena, métricas de latência e o status final do job (`SUCCEEDED`).
+2. `quality_report.json`: Registra o resultado da regra `EVENTS-SCHEMA-CONTRACT-DLQ` e a taxa de isolamento em quarentena.
 
-Com dados presentes, o Spark usa `recursiveFileLookup` para encontrar arquivos
-nas partições. Os checkpoints ficam em:
-
-- `checkpoints/events/alunos/`
-- `checkpoints/events/metas_municipio/`
-- `checkpoints/events/metas_uf/`
-- `checkpoints/events/metas_brasil/`
-
-O checkpoint registra os arquivos lidos por cada consulta. Os arquivos da
-landing não são removidos pelo processador; a retenção é controlada pela regra
-de lifecycle configurada no bucket.
-
-## Persistência na Silver
-
-Eventos de alunos são validados, enriquecidos com `sigla_uf` a partir do
-prefixo do código IBGE municipal e gravados em `silver/alunos_curado/`. O
-processador mede a latência entre `event_time` e o horário de ingestão. Se um
-lote tiver mais de um evento para o mesmo aluno e ano, mantém o evento mais
-recente antes do upsert.
-
-Eventos de metas são validados contra o domínio do prefixo, a rede esperada, a
-chave territorial e a meta oficial de 80%. Cada domínio é gravado em seu
-próprio destino:
-
-- `silver/meta_alfabetizacao_municipio/`
-- `silver/meta_alfabetizacao_uf/`
-- `silver/meta_alfabetizacao_brasil/`
-
-As metas são atualizadas por chave territorial, ano e rede. Duplicatas da
-mesma chave em um micro-lote são reduzidas ao evento mais recente antes do
-upsert. No AWS Glue, a persistência usa Delta Lake; o modo local usa Parquet.
-
-## Auditoria
-
-Cada execução grava um manifesto em
-`auditoria/events/ingestion_date=YYYY-MM-DD/run_id=.../manifest.json`.
-O manifesto inclui o total de eventos processados, contagens de alunos e
-metas por domínio e estatísticas de latência dos eventos de alunos. Quando há
-alterações na Silver, também é gravado um manifesto de atualização em
-`auditoria/silver/` para que a execução Gold subsequente não seja ignorada.
+Quando há novos eventos válidos integrados à Silver, o job atualiza também o manifesto em `auditoria/silver/` para ativar a re-agregação incremental na Camada Gold.

@@ -4,7 +4,7 @@ JOB AWS GLUE - CAMADA SILVER (src/scripts/quality_silver_layer.py)
 ===============================================================================
 Descrição: Processamento, deduplicação por janela (Window Function),
 limpeza, enriquecimento relacional, tratamento preservativo de NULOs (Saeb),
-JOIN e verificação da taxa de correspondência.
+JOIN relacional e verificação da taxa de correspondência.
 ===============================================================================
 """
 
@@ -25,7 +25,13 @@ from quality_lib import (
     check_join_ratio,
     deduplicate_by_window,
 )
-from manifest_lib import get_latest_bronze_manifest, validate_bronze_manifest
+from manifest_lib import (
+    get_latest_approved_silver_manifest,
+    get_latest_bronze_manifest,
+    validate_bronze_manifest,
+)
+from gold_aggregation import normalize_official_targets
+from quality_lib import persist_quality_report, quality_check_result
 
 sc = SparkContext()
 glueContext = GlueContext(sc)
@@ -63,11 +69,43 @@ if not S3_BUCKET:
 
 JOIN_THRESHOLD = float(os.getenv("JOIN_MATCH_THRESHOLD", "95.0"))
 BLOCK_ON_FAILURE = os.getenv("BLOCK_ON_QUALITY_FAILURE", "true").lower() == "true"
+SILVER_TRANSFORM_VERSION = "2026-11-official-inputs-v2"
+try:
+    silver_options = getResolvedOptions(
+        sys.argv,
+        [
+            "JOIN_MATCH_THRESHOLD",
+            "BLOCK_ON_QUALITY_FAILURE",
+            "OFFICIAL_TARGETS_SHARED_ACROSS_SERIES_CONFIRMED",
+        ],
+    )
+except Exception:
+    silver_options = {}
+JOIN_THRESHOLD = float(silver_options.get("JOIN_MATCH_THRESHOLD", str(JOIN_THRESHOLD)))
+BLOCK_ON_FAILURE = (
+    silver_options.get(
+        "BLOCK_ON_QUALITY_FAILURE",
+        "true" if BLOCK_ON_FAILURE else "false",
+    ).lower()
+    == "true"
+)
+TARGETS_SHARED_ACROSS_SERIES_CONFIRMED = (
+    silver_options.get(
+        "OFFICIAL_TARGETS_SHARED_ACROSS_SERIES_CONFIRMED",
+        os.getenv("OFFICIAL_TARGETS_SHARED_ACROSS_SERIES_CONFIRMED", ""),
+    ).lower()
+    == "true"
+)
 
 BRONZE_PATH = f"s3://{S3_BUCKET}/bronze/"
 SILVER_PATH = f"s3://{S3_BUCKET}/silver/"
-output_path = f"{SILVER_PATH}alunos_curado/"
-
+SILVER_RUN_PATH = f"{SILVER_PATH}runs/{run_id}/"
+output_path = f"{SILVER_RUN_PATH}alunos_oficiais/"
+target_output_paths = {
+    "municipio": f"{SILVER_RUN_PATH}metas_oficiais/municipio/",
+    "uf": f"{SILVER_RUN_PATH}metas_oficiais/uf/",
+    "brasil": f"{SILVER_RUN_PATH}metas_oficiais/brasil/",
+}
 print("=" * 75)
 print(" Iniciando processamento da Camada Silver.")
 print(f"   Bucket: {S3_BUCKET}")
@@ -321,7 +359,6 @@ def _rename_existing_columns(dataframe, rename_map):
 def _prepare_dimensions(tables):
     municipio = _drop_bronze_metadata(tables["municipio"])
     uf = _drop_bronze_metadata(tables["uf"])
-    meta_municipio = _drop_bronze_metadata(tables["meta_alfabetizacao_municipio"])
 
     municipio_rename = {
         "taxa_alfabetizacao": "taxa_alfabetizacao_municipio",
@@ -406,26 +443,32 @@ def _persist_curated_dataset(dataframe):
     print(" 7. Persistindo a Camada Silver em Delta Lake.")
     print("#" * 75 + "\n")
     print(f" Alvo do Dataset Delta Lake: {output_path}")
-    if DeltaTable.isDeltaTable(spark, output_path):
-        print(
-            " Tabela Delta existente detectada. Executando MERGE INTO "
-            "(Upsert por id_aluno + ano)..."
+    if "_source" not in dataframe.columns:
+        raise ValueError("A Silver oficial exige a coluna de proveniência '_source'.")
+    non_official = (
+        dataframe.filter(
+            F.col("_source").isNull()
+            | (F.col("_source") != F.lit("basedosdados_bigquery"))
         )
-        delta_target = DeltaTable.forPath(spark, output_path)
-        delta_target.alias("target").merge(
-            source=dataframe.alias("source"),
-            condition="target.id_aluno = source.id_aluno AND target.ano = source.ano",
-        ).whenMatchedUpdateAll().whenNotMatchedInsertAll().execute()
-        print("  Operação MERGE INTO executada na tabela Delta Silver.")
-    else:
-        print(" Criando nova Tabela Delta Silver inicial...")
-        dataframe.write.format("delta").mode("overwrite").save(output_path)
-        print("  Tabela Delta Silver inicial gravada.")
+        .limit(1)
+        .count()
+    )
+    if non_official:
+        raise ValueError(
+            "A Silver oficial contém linhas sem proveniência "
+            "basedosdados_bigquery; a publicação foi bloqueada."
+        )
+
+    dataframe.write.format("delta").mode("overwrite").option(
+        "overwriteSchema", "true"
+    ).save(output_path)
+    print(" Snapshot oficial de alunos gravado em Delta.")
 
     try:
         spark.sql(
             f"CREATE TABLE IF NOT EXISTS `{GLUE_DATABASE_NAME}`."
-            f"silver_alunos_curado USING DELTA LOCATION '{output_path}'"
+            f"silver_alunos_oficiais_run_{run_table_suffix} "
+            f"USING DELTA LOCATION '{output_path}'"
         )
     except Exception as catalog_error:
         raise RuntimeError(
@@ -434,8 +477,32 @@ def _persist_curated_dataset(dataframe):
         ) from catalog_error
     print(
         f" Tabela Silver registrada no Glue Data Catalog: "
-        f"{GLUE_DATABASE_NAME}.silver_alunos_curado"
+        f"{GLUE_DATABASE_NAME}.silver_alunos_oficiais_run_{run_table_suffix}"
     )
+
+
+def _persist_official_targets(targets):
+    table_names_by_level = {
+        "municipio": f"silver_metas_oficiais_municipio_run_{run_table_suffix}",
+        "uf": f"silver_metas_oficiais_uf_run_{run_table_suffix}",
+        "brasil": f"silver_metas_oficiais_brasil_run_{run_table_suffix}",
+    }
+    for level, dataframe in targets.items():
+        target_path = target_output_paths[level]
+        dataframe.write.format("delta").mode("overwrite").option(
+            "overwriteSchema", "true"
+        ).save(target_path)
+        table_name = table_names_by_level[level]
+        try:
+            spark.sql(
+                f"CREATE TABLE IF NOT EXISTS `{GLUE_DATABASE_NAME}`.`{table_name}` "
+                f"USING DELTA LOCATION '{target_path}'"
+            )
+        except Exception as catalog_error:
+            raise RuntimeError(
+                f"Não foi possível registrar a tabela Silver "
+                f"'{GLUE_DATABASE_NAME}.{table_name}'."
+            ) from catalog_error
 
 
 def _save_silver_manifest(metrics, match_ratio, output_rows):
@@ -462,7 +529,7 @@ def _save_silver_manifest(metrics, match_ratio, output_rows):
         s3_client.put_object(
             Bucket=S3_BUCKET,
             Key=manifest_key,
-            Body=json.dumps(manifest_data, indent=2),
+            Body=json.dumps(manifest_data, indent=2).encode("utf-8"),
             ContentType="application/json",
         )
     except ClientError as manifest_error:
@@ -512,7 +579,7 @@ else:
 
     # Chaves de negócio para diagnóstico de duplicidades por tabela
     TABLE_KEYS = {
-        "alunos": ["id_aluno", "id_municipio", "ano", "rede", "serie"],
+        "alunos": ["id_aluno", "id_municipio", "id_escola", "ano", "rede", "serie"],
         "municipio": ["id_municipio", "ano", "rede", "serie"],
         "uf": ["sigla_uf", "ano", "rede", "serie"],
         "meta_alfabetizacao_brasil": ["ano", "rede"],
@@ -546,8 +613,101 @@ else:
     df_joined = df_joined.withColumn("_processed_silver_at", F.current_timestamp())
     output_rows = df_joined.count()
 
+    target_sources = {
+        "municipio": "meta_alfabetizacao_municipio",
+        "uf": "meta_alfabetizacao_uf",
+        "brasil": "meta_alfabetizacao_brasil",
+    }
+    try:
+        normalized_targets = {
+            level: normalize_official_targets(
+                tables[source_name],
+                geo_level=level,
+                source_entity=source_name,
+                source_manifest=bronze_manifest.get("manifest_s3_uri", ""),
+                shared_across_series_confirmed=(TARGETS_SHARED_ACROSS_SERIES_CONFIRMED),
+            )
+            for level, source_name in target_sources.items()
+        }
+    except ValueError as error:
+        quality_report_key = (
+            f"auditoria/silver/ingestion_date={ingestion_date}/run_id={run_id}/"
+            "quality_report.json"
+        )
+        report = {
+            "run_id": run_id,
+            "layer": "silver",
+            "status": "FAILED",
+            "checks": [
+                quality_check_result(
+                    rule_id="SILVER-OFFICIAL-TARGET-CONTRACT",
+                    scope="all",
+                    status="FAIL",
+                    blocking=True,
+                    source="bronze_official_targets",
+                    detail=str(error),
+                )
+            ],
+        }
+        persist_quality_report(s3_client, S3_BUCKET, quality_report_key, report)
+        raise
+    target_counts = {
+        level: dataframe.count() for level, dataframe in normalized_targets.items()
+    }
+
+    match_passed = match_ratio >= JOIN_THRESHOLD
+    match_status = "PASS" if match_passed else ("FAIL" if BLOCK_ON_FAILURE else "WARN")
+    cardinality_passed = output_rows == int(metrics.get("total_left", 0))
+    quality_checks = [
+        quality_check_result(
+            rule_id="SILVER-MUNICIPALITY-MATCH-RATIO",
+            scope="students",
+            status=match_status,
+            blocking=BLOCK_ON_FAILURE,
+            threshold=JOIN_THRESHOLD,
+            observed=match_ratio,
+            denominator=metrics.get("total_left"),
+            source="municipality_dimension_join",
+        ),
+        quality_check_result(
+            rule_id="SILVER-JOIN-CARDINALITY",
+            scope="students",
+            status="PASS" if cardinality_passed else "FAIL",
+            blocking=True,
+            observed=output_rows,
+            denominator=metrics.get("total_left"),
+            source="students_to_dimensions_left_joins",
+            detail="Os joins dimensionais não podem multiplicar linhas de alunos.",
+        ),
+    ]
+    quality_report_key = (
+        f"auditoria/silver/ingestion_date={ingestion_date}/run_id={run_id}/"
+        "quality_report.json"
+    )
+    quality_report = {
+        "run_id": run_id,
+        "layer": "silver",
+        "status": (
+            "APPROVED" if match_status != "FAIL" and cardinality_passed else "FAILED"
+        ),
+        "checks": quality_checks,
+    }
+    persist_quality_report(s3_client, S3_BUCKET, quality_report_key, quality_report)
+    if quality_report["status"] != "APPROVED":
+        raise ValueError(
+            "Gates de qualidade Silver reprovados; a execução não foi publicada."
+        )
+    quality_report_uri = f"s3://{S3_BUCKET}/{quality_report_key}"
+
     _persist_curated_dataset(df_joined)
-    _save_silver_manifest(metrics, match_ratio, output_rows)
+    _persist_official_targets(normalized_targets)
+    _save_silver_manifest(
+        metrics,
+        match_ratio,
+        output_rows,
+        target_counts,
+        quality_report_uri,
+    )
 
 print("\n" + "=" * 75)
 print("Camada Silver concluída.")
