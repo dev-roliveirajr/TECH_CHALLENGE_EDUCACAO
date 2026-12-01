@@ -144,6 +144,19 @@ def _read_silver_dataset():
         ) from error
 
 
+def _read_silver_metas(level):
+    """Lê a tabela curada de metas da Silver para um determinado domínio."""
+    path = f"s3://{S3_BUCKET}/silver/metas_{level}/"
+    try:
+        try:
+            return spark.read.format("delta").load(path)
+        except Exception:
+            return spark.read.parquet(path)
+    except Exception as e:
+        print(f"  └─  Aviso: Não foi possível carregar metas da Silver ({path}): {e}")
+        return None
+
+
 def _validate_indicators(df_indicadores_mun):
     print(" 3. Executando validação cruzada municipal com a taxa publicada...")
     cv_passed = True
@@ -273,7 +286,7 @@ else:
     # 1. Leitura do Dataset Curado da Camada Silver
     df_silver, total_silver_rows = _read_silver_dataset()
 
-    # 2. Agregação ponderada em três níveis geográficos.
+    # 2. Agregação ponderada em três níveis geográficos (preservando _source se existente).
     print(" 2. Calculando indicadores ponderados municipais, estaduais e nacionais...")
     df_avaliados = df_silver.filter(
         F.col("proficiencia").isNotNull() & F.col("peso_aluno").isNotNull()
@@ -319,18 +332,22 @@ else:
     # 3. Validação cruzada disponível apenas no nível municipal.
     cv_passed, cv_diff = _validate_indicators(df_indicadores_mun)
 
-    # 4. Compara somente redes compatíveis com o dicionário das metas.
-    print(" 4. Construindo comparativos contra a meta oficial de 80%...")
+    # 4. Leitura das tabelas de metas da Silver e comparação dinâmica por ano
+    print(" 4. Construindo comparativos contra as metas oficiais pactuadas por ano...")
+    df_metas_mun_silver = _read_silver_metas("municipio")
+    df_metas_uf_silver = _read_silver_metas("uf")
+    df_metas_br_silver = _read_silver_metas("brasil")
 
-    df_desempenho_metas = compare_to_official_target(df_indicadores_mun, "3")
+    df_desempenho_metas = compare_to_official_target(
+        df_indicadores_mun, "3", df_metas_mun_silver
+    )
     df_desempenho_metas_uf = compare_to_official_target(
-        df_indicadores_uf_public,
-        "5",
+        df_indicadores_uf_public, "5", df_metas_uf_silver
     )
     df_desempenho_metas_brasil = compare_to_official_target(
-        df_indicadores_brasil_public,
-        "5",
+        df_indicadores_brasil_public, "5", df_metas_br_silver
     )
+
     meta_datasets = {
         "metas_municipais": df_desempenho_metas,
         "metas_uf": df_desempenho_metas_uf,
@@ -343,8 +360,8 @@ else:
         + ", ".join(f"{name}={count:,}" for name, count in meta_counts.items())
     )
 
-    # 5. Feature Store com uma única variável-alvo baseada na meta oficial.
-    print(" 5. Construindo o conjunto de características...")
+    # 5. Feature Store com a variável-alvo rotulo_alvo derivada do status em 3 estados
+    print(" 5. Construindo o conjunto de características para ML...")
     feature_datasets = {
         "features_municipais": build_feature_store(df_desempenho_metas),
         "features_uf": build_feature_store(df_desempenho_metas_uf),
@@ -397,7 +414,7 @@ else:
         },
         "cross_validation_passed": cv_passed,
         "cross_validation_diff_percent": round(cv_diff, 4),
-        "target_meta_pactuada": "80.0%",
+        "target_meta_pactuada": "Dinamica por Ano (meta_alfabetizacao_YYYY)",
         "gold_s3_prefixes": {
             **gold_paths,
         },
