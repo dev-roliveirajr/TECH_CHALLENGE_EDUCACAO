@@ -371,7 +371,7 @@ def _prepare_dimensions(tables):
             F.lit("Federal"),
             F.lit("1"),
             F.lit("Pública"),
-            F.lit("7"),
+            F.lit("5"),
         ]
     )
     meta_municipio = meta_municipio.withColumn(
@@ -448,8 +448,7 @@ def _persist_curated_dataset(dataframe):
         raise ValueError("A Silver oficial exige a coluna de proveniência '_source'.")
     non_official = (
         dataframe.filter(
-            F.col("_source").isNull()
-            | (F.col("_source") != F.lit(SOURCE_DATA))
+            F.col("_source").isNull() | (F.col("_source") != F.lit(SOURCE_DATA))
         )
         .limit(1)
         .count()
@@ -661,35 +660,39 @@ else:
         "brasil": "meta_alfabetizacao_brasil",
     }
 
-    # Mapeamento de chaves negociais por nível para pegar o snapshot mais recente de metas 
-    target_keys = { 
-        "municipio": ["id_municipio", "ano", "rede"], 
-        "uf": ["sigla_uf", "ano", "rede"], 
-        "brasil": ["ano", "rede"] 
+    # Mapeamento de chaves negociais por nível para pegar o snapshot mais recente de metas
+    target_keys = {
+        "municipio": ["id_municipio", "ano", "rede"],
+        "uf": ["sigla_uf", "ano", "rede"],
+        "brasil": ["ano", "rede"],
     }
 
     try:
         targets_cleaned = {}
         for level, source_name in target_sources.items():
             df_raw = tables[source_name]
-            
+
             # 1. Deduplica mantendo o registro mais recente (_ingested_at / ano)
             valid_keys = [key for key in target_keys[level] if key in df_raw.columns]
-            order_cols = ["ano", "_ingested_at"] if "_ingested_at" in df_raw.columns else ["ano"]
-            
+            order_cols = (
+                ["ano", "_ingested_at"] if "_ingested_at" in df_raw.columns else ["ano"]
+            )
+
             df_dedup = deduplicate_by_window(
                 df=df_raw,
                 key_columns=valid_keys,
                 order_by_cols=order_cols,
                 ascending=False,
             )
-            
+
             # 2. Remove metadados exclusivos da Bronze após a deduplicação
             df_clean = _drop_bronze_metadata(df_dedup)
-            
+
             # 3. Adiciona origem e carimbo de data/hora Silver
             df_clean = df_clean.withColumn("_source", F.lit(SOURCE_DATA))
-            targets_cleaned[level] = df_clean.withColumn("_processed_silver_at", F.current_timestamp())
+            targets_cleaned[level] = df_clean.withColumn(
+                "_processed_silver_at", F.current_timestamp()
+            )
 
     except ValueError as error:
         quality_report_key = (

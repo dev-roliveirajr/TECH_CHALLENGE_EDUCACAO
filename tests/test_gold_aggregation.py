@@ -162,6 +162,37 @@ def test_indicators_are_weighted_at_each_geographic_level(spark, student_rows):
     assert brasil.select("sigla_uf").first()[0] is None
 
 
+def test_aggregation_combines_sources_for_the_same_business_group(spark):
+    students = spark.createDataFrame(
+        [
+            ("1", "AA", 2024, "3", "2", 700.0, 1.0, "1", "basededados_bigquery"),
+            ("1", "AA", 2024, "3", "2", 800.0, 1.0, "0", "streaming_event"),
+        ],
+        [
+            "id_municipio",
+            "sigla_uf",
+            "ano",
+            "rede",
+            "serie",
+            "proficiencia",
+            "peso_aluno",
+            "alfabetizado",
+            "_source",
+        ],
+    )
+
+    indicators = aggregate_indicators(
+        students,
+        ["id_municipio", "sigla_uf", "ano", "rede", "serie"],
+    )
+
+    assert indicators.count() == 1
+    row = indicators.first()
+    assert row["total_alunos_avaliados"] == 2
+    assert row["taxa_alfabetizacao_recalculada"] == 50.0
+    assert "_source" not in indicators.columns
+
+
 def test_public_indicators_combine_state_and_municipal_networks_by_weight(
     spark, student_rows
 ):
@@ -201,18 +232,61 @@ def test_public_indicators_combine_state_and_municipal_networks_by_weight(
     assert national["taxa_alfabetizacao_recalculada"] == 55.56
 
 
-def test_comparisons_match_official_network_and_80_percent_target(spark, student_rows):
+def test_comparisons_use_year_and_geography_specific_metas(spark, student_rows):
     indicators = _indicators_by_level(spark, student_rows)
     students = spark.createDataFrame(student_rows)
 
-    municipal = compare_to_official_target(indicators["municipio"], "3")
+    municipal_metas = spark.createDataFrame(
+        [
+            ("1", 2024, "Municipal", 60.0, 80.0),
+            ("2", 2024, "Municipal", 85.0, 80.0),
+            ("3", 2024, "Municipal", 55.0, 80.0),
+        ],
+        [
+            "id_municipio",
+            "ano",
+            "rede",
+            "meta_alfabetizacao_2024",
+            "meta_alfabetizacao_2030",
+        ],
+    )
+    uf_metas = spark.createDataFrame(
+        [
+            ("AA", 2024, "Pública", 60.0, 80.0),
+            ("BB", 2024, "Pública", 45.0, 80.0),
+        ],
+        [
+            "sigla_uf",
+            "ano",
+            "rede",
+            "meta_alfabetizacao_2024",
+            "meta_alfabetizacao_2030",
+        ],
+    )
+    brasil_metas = spark.createDataFrame(
+        [(2024, "Pública", 55.0, 80.0)],
+        [
+            "ano",
+            "rede",
+            "meta_alfabetizacao_2024",
+            "meta_alfabetizacao_2030",
+        ],
+    )
+
+    municipal = compare_to_official_target(
+        indicators["municipio"], "3", municipal_metas, "id_municipio"
+    )
     uf = compare_to_official_target(
         aggregate_public_indicators(students, ["sigla_uf", "ano", "serie"]),
         "5",
+        uf_metas,
+        "sigla_uf",
     )
     brasil = compare_to_official_target(
         aggregate_public_indicators(students, ["ano", "serie"]),
         "5",
+        brasil_metas,
+        None,
     )
 
     assert {row["rede"] for row in municipal.select("rede").distinct().collect()} == {
@@ -222,36 +296,260 @@ def test_comparisons_match_official_network_and_80_percent_target(spark, student
     assert {row["rede"] for row in brasil.select("rede").distinct().collect()} == {"5"}
 
     municipal_below_target = municipal.filter("id_municipio = '1'").first()
+    assert municipal_below_target["meta_ano_vigente"] == 60.0
     assert municipal_below_target["meta_pactuada_2030"] == 80.0
-    assert municipal_below_target["gap_para_meta"] == -55.0
+    assert municipal_below_target["gap_para_meta"] == -35.0
     assert municipal_below_target["status_meta"] == "Não Atingiu a Meta"
+    assert municipal.filter("id_municipio = '2'").first()["status_meta"] == (
+        "Atingiu a Meta"
+    )
     assert (
         uf.filter("sigla_uf = 'AA'").first()["taxa_alfabetizacao_recalculada"] == 57.14
     )
+    assert uf.filter("sigla_uf = 'AA'").first()["meta_ano_vigente"] == 60.0
     assert brasil.first()["taxa_alfabetizacao_recalculada"] == 55.56
+    assert brasil.first()["meta_ano_vigente"] == 55.0
 
 
-def test_feature_stores_keep_each_level_and_the_official_target(spark, student_rows):
-    indicators = _indicators_by_level(spark, student_rows)
-    students = spark.createDataFrame(student_rows)
-    comparisons = [
-        compare_to_official_target(indicators["municipio"], "3"),
-        compare_to_official_target(
-            aggregate_public_indicators(students, ["sigla_uf", "ano", "serie"]),
-            "5",
-        ),
-        compare_to_official_target(
-            aggregate_public_indicators(students, ["ano", "serie"]),
-            "5",
-        ),
-    ]
+def test_each_year_uses_its_own_annual_meta_column(spark):
+    indicators = spark.createDataFrame(
+        [
+            ("1", 2024, "3", 60.0),
+            ("1", 2025, "3", 63.0),
+        ],
+        [
+            "id_municipio",
+            "ano",
+            "rede",
+            "taxa_alfabetizacao_recalculada",
+        ],
+    )
+    metas = spark.createDataFrame(
+        [
+            ("1", 2024, "Municipal", 59.9, 64.0, 80.0),
+            ("1", 2025, "Municipal", 59.9, 64.0, 80.0),
+        ],
+        [
+            "id_municipio",
+            "ano",
+            "rede",
+            "meta_alfabetizacao_2024",
+            "meta_alfabetizacao_2025",
+            "meta_alfabetizacao_2030",
+        ],
+    )
 
-    feature_stores = [build_feature_store(comparison) for comparison in comparisons]
-    assert [feature_store.count() for feature_store in feature_stores] == [3, 2, 1]
-    for feature_store in feature_stores:
-        assert "rotulo_alvo" in feature_store.columns
-        assert "status_meta" not in feature_store.columns
-        assert feature_store.filter("meta_pactuada_2030 != 80.0").count() == 0
+    compared = compare_to_official_target(indicators, "3", metas, "id_municipio")
+    rows = {row["ano"]: row for row in compared.collect()}
+
+    assert rows[2024]["meta_ano_vigente"] == 59.9
+    assert rows[2024]["gap_para_meta"] == 0.1
+    assert rows[2025]["meta_ano_vigente"] == 64.0
+    assert rows[2025]["gap_para_meta"] == -1.0
+
+
+def test_status_distinguishes_missing_result_and_missing_meta(spark):
+    indicators = spark.createDataFrame(
+        [
+            ("1", 2023, "3", "2", "source", 65.0),
+            ("2", 2024, "3", "2", "source", None),
+            ("3", 2025, "3", "2", "source", 65.0),
+            ("4", 2024, "3", "2", "source", 69.0),
+            ("5", 2024, "3", "2", "source", 75.0),
+        ],
+        [
+            "id_municipio",
+            "ano",
+            "rede",
+            "serie",
+            "_source",
+            "taxa_alfabetizacao_recalculada",
+        ],
+    )
+    metas = spark.createDataFrame(
+        [
+            ("1", 2023, "Municipal", "source", 60.0, 70.0, 80.0),
+            ("2", 2024, "Municipal", "source", 70.0, 70.0, 80.0),
+            ("3", 2025, "Municipal", "source", 60.0, None, 80.0),
+            ("4", 2024, "Municipal", "source", 70.0, 70.0, 80.0),
+            ("5", 2024, "Municipal", "source", 70.0, 70.0, 80.0),
+        ],
+        [
+            "id_municipio",
+            "ano",
+            "rede",
+            "_source",
+            "meta_alfabetizacao_2024",
+            "meta_alfabetizacao_2025",
+            "meta_alfabetizacao_2030",
+        ],
+    )
+
+    compared = compare_to_official_target(indicators, "3", metas, "id_municipio")
+    rows = {row["id_municipio"]: row for row in compared.collect()}
+
+    assert rows["1"]["meta_ano_vigente"] is None
+    assert rows["1"]["gap_para_meta"] is None
+    assert rows["1"]["status_meta"] == "Sem Meta Cadastrada"
+    assert rows["2"]["status_meta"] == "Sem Resultado Calculado"
+    assert rows["2"]["gap_para_meta"] is None
+    assert rows["3"]["status_meta"] == "Sem Meta Cadastrada"
+    assert rows["3"]["meta_ano_vigente"] is None
+    assert rows["4"]["status_meta"] == "Não Atingiu a Meta"
+    assert rows["4"]["gap_para_meta"] == -1.0
+    assert rows["5"]["status_meta"] == "Atingiu a Meta"
+
+
+def test_join_ignores_source_and_keeps_series_separate(spark):
+    indicators = spark.createDataFrame(
+        [
+            ("1", 2024, "3", "2", "basededados_bigquery", 60.0),
+            ("1", 2024, "3", "3", "basededados_bigquery", 75.0),
+            ("1", 2024, "3", "4", "streaming_event", 90.0),
+        ],
+        [
+            "id_municipio",
+            "ano",
+            "rede",
+            "serie",
+            "_source",
+            "taxa_alfabetizacao_recalculada",
+        ],
+    )
+    metas = spark.createDataFrame(
+        [
+            (
+                "1",
+                2024,
+                "Municipal",
+                "basededados_bigquery",
+                70.0,
+                80.0,
+            )
+        ],
+        [
+            "id_municipio",
+            "ano",
+            "rede",
+            "_source",
+            "meta_alfabetizacao_2024",
+            "meta_alfabetizacao_2030",
+        ],
+    )
+
+    compared = compare_to_official_target(indicators, "3", metas, "id_municipio")
+    rows = {row["serie"]: row for row in compared.collect()}
+
+    assert len(rows) == 3
+    assert rows["2"]["meta_ano_vigente"] == 70.0
+    assert rows["2"]["status_meta"] == "Não Atingiu a Meta"
+    assert rows["3"]["meta_ano_vigente"] == 70.0
+    assert rows["3"]["status_meta"] == "Atingiu a Meta"
+    assert rows["4"]["meta_ano_vigente"] == 70.0
+    assert rows["4"]["status_meta"] == "Atingiu a Meta"
+    assert "_source" not in compared.columns
+
+
+def test_duplicate_meta_business_keys_raise_error(spark):
+    indicators = spark.createDataFrame(
+        [("1", 2024, "3", 60.0)],
+        ["id_municipio", "ano", "rede", "taxa_alfabetizacao_recalculada"],
+    )
+    metas = spark.createDataFrame(
+        [
+            ("1", 2024, "Municipal", 70.0),
+            ("1", 2024, "Municipal", 75.0),
+        ],
+        [
+            "id_municipio",
+            "ano",
+            "rede",
+            "meta_alfabetizacao_2024",
+        ],
+    )
+
+    with pytest.raises(ValueError, match="mais de uma linha por chave"):
+        compare_to_official_target(indicators, "3", metas, "id_municipio")
+
+
+def test_missing_meta_table_is_an_explicit_error(spark):
+    indicators = spark.createDataFrame(
+        [("1", 2024, "3", 60.0)],
+        ["id_municipio", "ano", "rede", "taxa_alfabetizacao_recalculada"],
+    )
+
+    with pytest.raises(ValueError, match="obrigatória"):
+        compare_to_official_target(indicators, "3", None, "id_municipio")
+
+
+def test_missing_geographic_key_does_not_broadcast_national_meta(spark):
+    indicators = spark.createDataFrame(
+        [("1", 2024, "3", 60.0)],
+        ["id_municipio", "ano", "rede", "taxa_alfabetizacao_recalculada"],
+    )
+    national_metas = spark.createDataFrame(
+        [(2024, "Municipal", 70.0)],
+        ["ano", "rede", "meta_alfabetizacao_2024"],
+    )
+
+    with pytest.raises(ValueError, match="chave geográfica"):
+        compare_to_official_target(indicators, "3", national_metas, "id_municipio")
+
+
+def test_feature_stores_exclude_comparison_outputs(spark):
+    comparison = spark.createDataFrame(
+        [
+            (
+                "1",
+                "AA",
+                2024,
+                "3",
+                "2",
+                "source",
+                10,
+                15.0,
+                720.0,
+                65.0,
+                60.0,
+                80.0,
+                59.9,
+                5.0,
+                "Atingiu a Meta",
+            )
+        ],
+        [
+            "id_municipio",
+            "sigla_uf",
+            "ano",
+            "rede",
+            "serie",
+            "_source",
+            "total_alunos_avaliados",
+            "soma_peso_amostral",
+            "media_proficiencia_simples",
+            "taxa_alfabetizacao_recalculada",
+            "meta_ano_vigente",
+            "meta_pactuada_2030",
+            "meta_alfabetizacao_2024",
+            "gap_para_meta",
+            "status_meta",
+        ],
+    )
+
+    feature_store = build_feature_store(comparison)
+    comparison_columns = {
+        "taxa_alfabetizacao_recalculada",
+        "meta_ano_vigente",
+        "meta_pactuada_2030",
+        "meta_alfabetizacao_2024",
+        "gap_para_meta",
+        "status_meta",
+        "rotulo_alvo",
+    }
+
+    assert feature_store.count() == 1
+    assert comparison_columns.isdisjoint(feature_store.columns)
+    assert "_source" not in feature_store.columns
 
 
 def test_gold_skip_requires_the_current_transformation_version():

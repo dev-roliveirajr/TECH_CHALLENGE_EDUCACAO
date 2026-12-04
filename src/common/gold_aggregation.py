@@ -8,19 +8,12 @@ FEATURE_COLUMNS = [
     "ano",
     "rede",
     "serie",
-    "_source",
     "total_alunos_avaliados",
     "soma_peso_amostral",
     "media_proficiencia_simples",
-    "taxa_alfabetizacao_recalculada",
-    "meta_ano_vigente",
-    "meta_pactuada_2030",
-    "gap_para_meta",
-    "status_meta",
-    "_created_gold_at",
 ]
 
-GOLD_TRANSFORM_VERSION = "2026-11-dynamic-target-3state-v2"
+GOLD_TRANSFORM_VERSION = "2026-12-annual-target-source-agnostic-v4"
 
 
 def aggregate_indicators(
@@ -29,17 +22,12 @@ def aggregate_indicators(
     official_rate_column=None,
 ):
     """Calcula a taxa ponderada e indicadores para uma granularidade geográfica."""
-    # Garante a inclusão de '_source' no agrupamento se a coluna existir no DataFrame
-    actual_group_cols = list(group_columns)
-    if "_source" in students.columns and "_source" not in actual_group_cols:
-        actual_group_cols.append("_source")
-
     aggregations = [
         F.count("*").alias("total_alunos_avaliados"),
         F.sum("peso_aluno").alias("soma_peso_amostral"),
         F.sum(
             F.when(
-                F.col("alfabetizado").isin("Sim", "1", 1),
+                F.lower(F.col("alfabetizado").cast("string")).isin("sim", "1", "true"),
                 F.col("peso_aluno"),
             ).otherwise(0)
         ).alias("soma_peso_alfabetizados"),
@@ -53,7 +41,7 @@ def aggregate_indicators(
             ).alias("taxa_alfabetizacao_oficial_inep")
         )
 
-    indicators = students.groupBy(*actual_group_cols).agg(*aggregations)
+    indicators = students.groupBy(*group_columns).agg(*aggregations)
     if "taxa_alfabetizacao_oficial_inep" not in indicators.columns:
         indicators = indicators.withColumn(
             "taxa_alfabetizacao_oficial_inep",
@@ -74,9 +62,6 @@ def aggregate_indicators(
         if column not in indicators.columns:
             indicators = indicators.withColumn(column, F.lit(None).cast("string"))
 
-    if "_source" not in indicators.columns:
-        indicators = indicators.withColumn("_source", F.lit("basedosdados_bigquery"))
-
     return indicators
 
 
@@ -91,63 +76,139 @@ def aggregate_public_indicators(students, group_columns):
     )
 
 
-def compare_to_official_target(indicators, target_network, df_metas=None):
-    """
-    Compara o desempenho recalculado contra a meta oficial do respectivo nível e ano.
-    Se df_metas for fornecido, realiza o JOIN e calcula a meta vigente do ano (meta_alfabetizacao_YYYY).
-    Caso contrário, utiliza fallback para a meta final de 2030 (80.0%).
-    """
-    df_filtered = indicators.filter(F.col("rede") == target_network)
+def _normalize_meta_network(meta_frame, target_network):
+    meta_frame = meta_frame.withColumn("rede", F.col("rede").cast("string"))
+    if target_network == "3":
+        return meta_frame.withColumn(
+            "rede",
+            F.when(F.col("rede") == "Municipal", F.lit("3")).otherwise(F.col("rede")),
+        )
+    if target_network == "5":
+        return meta_frame.withColumn(
+            "rede",
+            F.when(
+                F.col("rede").isin(
+                    "Pública",
+                    "Pública (Estadual e Municipal)",
+                ),
+                F.lit("5"),
+            ).otherwise(F.col("rede")),
+        )
+    return meta_frame
 
-    if df_metas is not None:
-        # Prepara chaves de join relacional entre indicadores e tabela de metas
-        join_keys = ["ano", "rede"]
-        if "id_municipio" in df_filtered.columns and "id_municipio" in df_metas.columns:
-            join_keys.append("id_municipio")
-        elif "sigla_uf" in df_filtered.columns and "sigla_uf" in df_metas.columns:
-            join_keys.append("sigla_uf")
 
-        # Se ambas as tabelas possuírem _source, inclui no join
-        if "_source" in df_filtered.columns and "_source" in df_metas.columns:
-            join_keys.append("_source")
+def _prepare_meta_join(indicators, df_metas, target_network, geographic_key):
+    required_keys = {"ano", "rede"}
+    if not required_keys.issubset(indicators.columns) or not required_keys.issubset(
+        df_metas.columns
+    ):
+        raise ValueError("Indicadores e metas devem conter as colunas 'ano' e 'rede'.")
 
-        # Seleciona apenas colunas relevantes da tabela de metas para evitar colisões
-        meta_cols_to_select = list(set(join_keys + [
-            c for c in df_metas.columns if c.startswith("meta_alfabetizacao_") or c == "taxa_alfabetizacao"
-        ]))
-        df_metas_sub = df_metas.select(*meta_cols_to_select)
+    df_filtered = indicators.filter(F.col("rede").cast("string") == target_network)
+    if "_source" in df_filtered.columns:
+        df_filtered = df_filtered.drop("_source")
+    meta_frame = _normalize_meta_network(df_metas, target_network)
+    df_filtered = df_filtered.withColumn("ano", F.col("ano").cast("int")).withColumn(
+        "rede", F.col("rede").cast("string")
+    )
+    meta_frame = meta_frame.withColumn("ano", F.col("ano").cast("int"))
 
-        joined = df_filtered.join(df_metas_sub, on=join_keys, how="left")
-
-        # Determina a meta dinâmica do ano
-        target_col_expr = (
-            F.when(F.col("ano") == 2024, F.coalesce(F.col("meta_alfabetizacao_2024"), F.lit(67.0)))
-            .when(F.col("ano") == 2025, F.coalesce(F.col("meta_alfabetizacao_2025"), F.lit(69.5)))
-            .when(F.col("ano") == 2026, F.coalesce(F.col("meta_alfabetizacao_2026"), F.lit(71.8)))
-            .when(F.col("ano") == 2027, F.coalesce(F.col("meta_alfabetizacao_2027"), F.lit(74.0)))
-            .when(F.col("ano") == 2028, F.coalesce(F.col("meta_alfabetizacao_2028"), F.lit(76.1)))
-            .when(F.col("ano") == 2029, F.coalesce(F.col("meta_alfabetizacao_2029"), F.lit(78.1)))
-            .when(F.col("ano") >= 2030, F.coalesce(F.col("meta_alfabetizacao_2030"), F.lit(80.0)))
-            .otherwise(F.coalesce(F.col("meta_alfabetizacao_2024"), F.col("taxa_alfabetizacao"), F.lit(80.0)))
+    join_keys = ["ano", "rede"]
+    if geographic_key:
+        if (
+            geographic_key not in df_filtered.columns
+            or geographic_key not in meta_frame.columns
+        ):
+            raise ValueError(
+                f"A chave geográfica '{geographic_key}' deve existir nos "
+                "indicadores e na tabela de metas."
+            )
+        df_filtered = df_filtered.withColumn(
+            geographic_key, F.col(geographic_key).cast("string")
+        )
+        meta_frame = meta_frame.withColumn(
+            geographic_key, F.col(geographic_key).cast("string")
+        )
+        join_keys.append(geographic_key)
+    elif any(key in meta_frame.columns for key in ("id_municipio", "sigla_uf")):
+        raise ValueError(
+            "A tabela de metas possui chave geográfica, mas a comparação "
+            "não especificou o nível."
         )
 
-        joined = joined.withColumn("meta_ano_vigente", target_col_expr)
+    return df_filtered, meta_frame, join_keys
+
+
+def _validate_unique_meta_keys(meta_frame, join_keys):
+    duplicate_keys = (
+        meta_frame.groupBy(*join_keys)
+        .count()
+        .filter(F.col("count") > 1)
+        .limit(1)
+        .count()
+    )
+    if duplicate_keys:
+        raise ValueError(
+            "A tabela Silver de metas contém mais de uma linha por chave: "
+            + ", ".join(join_keys)
+        )
+
+
+def compare_to_official_target(indicators, target_network, df_metas, geographic_key):
+    """
+    Compara o desempenho com a meta pactuada do mesmo ano, rede e geografia.
+
+    A tabela de metas deve conter as colunas anuais e as chaves do nível
+    geográfico. Ausência de meta resulta em meta nula, nunca em fallback.
+    """
+    if df_metas is None:
+        raise ValueError("A tabela Silver de metas é obrigatória para a comparação.")
+
+    target_network = str(target_network)
+    df_filtered, meta_frame, join_keys = _prepare_meta_join(
+        indicators, df_metas, target_network, geographic_key
+    )
+
+    annual_meta_columns = sorted(
+        column
+        for column in meta_frame.columns
+        if column.startswith("meta_alfabetizacao_")
+        and column.rsplit("_", 1)[-1].isdigit()
+    )
+    if not annual_meta_columns:
+        raise ValueError(
+            "A tabela Silver de metas não contém colunas anuais "
+            "'meta_alfabetizacao_YYYY'."
+        )
+
+    meta_columns = list(dict.fromkeys([*join_keys, *annual_meta_columns]))
+    meta_frame = meta_frame.select(*meta_columns)
+    _validate_unique_meta_keys(meta_frame, join_keys)
+
+    joined = df_filtered.join(meta_frame, on=join_keys, how="left")
+    target_expression = F.lit(None).cast("double")
+    for column in annual_meta_columns:
+        year = int(column.rsplit("_", 1)[-1])
+        target_expression = F.when(
+            F.col("ano") == year,
+            F.col(column).cast("double"),
+        ).otherwise(target_expression)
+
+    joined = joined.withColumn("meta_ano_vigente", target_expression)
+    if "meta_alfabetizacao_2030" in joined.columns:
         joined = joined.withColumn(
             "meta_pactuada_2030",
-            F.coalesce(F.col("meta_alfabetizacao_2030"), F.lit(80.0))
+            F.col("meta_alfabetizacao_2030").cast("double"),
         )
     else:
-        # Fallback sem a tabela Silver de metas
-        joined = df_filtered.withColumn("meta_ano_vigente", F.lit(80.0))
-        joined = joined.withColumn("meta_pactuada_2030", F.lit(80.0))
+        joined = joined.withColumn("meta_pactuada_2030", F.lit(None).cast("double"))
 
-    # Cálculo de Gap e Status de Meta em 3 Estados
     return (
-        joined
-        .withColumn(
+        joined.withColumn(
             "gap_para_meta",
             F.when(
-                F.col("taxa_alfabetizacao_recalculada").isNotNull() & F.col("meta_ano_vigente").isNotNull(),
+                F.col("taxa_alfabetizacao_recalculada").isNotNull()
+                & F.col("meta_ano_vigente").isNotNull(),
                 F.round(
                     F.col("taxa_alfabetizacao_recalculada") - F.col("meta_ano_vigente"),
                     2,
@@ -188,10 +249,6 @@ def should_skip_gold_processing(
 
 
 def build_feature_store(meta_dataset):
-    """Seleciona as características e o rótulo-alvo para um nível geográfico."""
+    """Publica dados Gold sem as colunas de resultado da comparação."""
     valid_cols = [c for c in FEATURE_COLUMNS if c in meta_dataset.columns]
-    feature_columns = [
-        F.col(column).alias("rotulo_alvo") if column == "status_meta" else F.col(column)
-        for column in valid_cols
-    ]
-    return meta_dataset.select(*feature_columns)
+    return meta_dataset.select(*[F.col(column) for column in valid_cols])

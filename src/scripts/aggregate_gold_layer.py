@@ -150,11 +150,41 @@ def _read_silver_metas(level):
     try:
         try:
             return spark.read.format("delta").load(path)
-        except Exception:
-            return spark.read.parquet(path)
-    except Exception as e:
-        print(f"  └─  Aviso: Não foi possível carregar metas da Silver ({path}): {e}")
-        return None
+        except Exception as delta_error:
+            try:
+                dataframe = spark.read.parquet(path)
+                print(
+                    f"  └─  Metas de {level} carregadas como Parquet "
+                    f"(Delta indisponível: {delta_error})."
+                )
+                return dataframe
+            except Exception as parquet_error:
+                raise RuntimeError(
+                    f"Falha ao carregar metas Silver de {level} em {path}; "
+                    f"leitura Delta: {delta_error}; leitura Parquet: {parquet_error}"
+                ) from parquet_error
+    except RuntimeError:
+        raise
+    except Exception as error:
+        raise RuntimeError(
+            f"Falha ao carregar metas Silver de {level} em {path}."
+        ) from error
+
+
+def _meta_join_metrics(dataframe):
+    counts = dataframe.agg(
+        F.count("*").alias("rows"),
+        F.sum(F.when(F.col("meta_ano_vigente").isNotNull(), 1).otherwise(0)).alias(
+            "matched_rows"
+        ),
+    ).first()
+    total_rows = counts["rows"]
+    matched_rows = counts["matched_rows"] or 0
+    return {
+        "rows": total_rows,
+        "matched_rows": matched_rows,
+        "unmatched_rows": total_rows - matched_rows,
+    }
 
 
 def _validate_indicators(df_indicadores_mun):
@@ -184,7 +214,7 @@ def _write_gold_datasets(datasets):
         print(f"  └─  {dataset_name} salvo em: {target_path}")
 
 
-def _register_gold_tables():
+def _register_gold_tables(replace_existing=False):
     print("\n Registrando tabelas Gold no Athena / Glue Data Catalog...")
     catalog_tables = [
         ("gold_indicadores_municipais", "indicadores_municipais"),
@@ -200,19 +230,21 @@ def _register_gold_tables():
 
     for table_name, dataset_name in catalog_tables:
         table_path = gold_paths[dataset_name]
+        qualified_table = f"`{GLUE_DATABASE_NAME}`.`{table_name}`"
         try:
+            if replace_existing:
+                spark.sql(f"DROP TABLE IF EXISTS {qualified_table}")
             spark.sql(
-                f"CREATE TABLE IF NOT EXISTS `{GLUE_DATABASE_NAME}`.`{table_name}` "
+                f"CREATE TABLE IF NOT EXISTS {qualified_table} "
                 f"USING PARQUET LOCATION '{table_path}'"
             )
             print(
                 f"  Tabela `{GLUE_DATABASE_NAME}`.`{table_name}` registrada no catálogo."
             )
         except Exception as catalog_error:
-            print(
-                f" Aviso ao registrar tabela '{table_name}' no Catalog: "
-                f"{catalog_error}"
-            )
+            raise RuntimeError(
+                f"Falha ao registrar a tabela Gold `{table_name}` no catálogo."
+            ) from catalog_error
 
 
 def _save_gold_manifest(manifest_content):
@@ -286,7 +318,7 @@ else:
     # 1. Leitura do Dataset Curado da Camada Silver
     df_silver, total_silver_rows = _read_silver_dataset()
 
-    # 2. Agregação ponderada em três níveis geográficos (preservando _source se existente).
+    # 2. Agregação ponderada por chave analítica, sem separar por proveniência.
     print(" 2. Calculando indicadores ponderados municipais, estaduais e nacionais...")
     df_avaliados = df_silver.filter(
         F.col("proficiencia").isNotNull() & F.col("peso_aluno").isNotNull()
@@ -337,15 +369,24 @@ else:
     df_metas_mun_silver = _read_silver_metas("municipio")
     df_metas_uf_silver = _read_silver_metas("uf")
     df_metas_br_silver = _read_silver_metas("brasil")
+    meta_input_counts = {
+        "municipio": df_metas_mun_silver.count(),
+        "uf": df_metas_uf_silver.count(),
+        "brasil": df_metas_br_silver.count(),
+    }
+    print(
+        "  └─  Metas Silver carregadas: "
+        + ", ".join(f"{level}={count:,}" for level, count in meta_input_counts.items())
+    )
 
     df_desempenho_metas = compare_to_official_target(
-        df_indicadores_mun, "3", df_metas_mun_silver
+        df_indicadores_mun, "3", df_metas_mun_silver, "id_municipio"
     )
     df_desempenho_metas_uf = compare_to_official_target(
-        df_indicadores_uf_public, "5", df_metas_uf_silver
+        df_indicadores_uf_public, "5", df_metas_uf_silver, "sigla_uf"
     )
     df_desempenho_metas_brasil = compare_to_official_target(
-        df_indicadores_brasil_public, "5", df_metas_br_silver
+        df_indicadores_brasil_public, "5", df_metas_br_silver, None
     )
 
     meta_datasets = {
@@ -353,15 +394,37 @@ else:
         "metas_uf": df_desempenho_metas_uf,
         "metas_brasil": df_desempenho_metas_brasil,
     }
-    meta_counts = {name: dataframe.count() for name, dataframe in meta_datasets.items()}
+    meta_join_metrics = {
+        level: _meta_join_metrics(dataframe)
+        for level, dataframe in (
+            ("municipio", df_desempenho_metas),
+            ("uf", df_desempenho_metas_uf),
+            ("brasil", df_desempenho_metas_brasil),
+        )
+    }
+    meta_counts = {
+        name: meta_join_metrics[level]["rows"]
+        for name, level in (
+            ("metas_municipais", "municipio"),
+            ("metas_uf", "uf"),
+            ("metas_brasil", "brasil"),
+        )
+    }
     total_metas_rows = sum(meta_counts.values())
     print(
         "  └─  Comparativos calculados: "
         + ", ".join(f"{name}={count:,}" for name, count in meta_counts.items())
     )
+    print(
+        "  └─  Metas correspondidas / sem correspondência: "
+        + ", ".join(
+            f"{level}={metrics['matched_rows']:,}/{metrics['unmatched_rows']:,}"
+            for level, metrics in meta_join_metrics.items()
+        )
+    )
 
-    # 5. Feature Store com a variável-alvo rotulo_alvo derivada do status em 3 estados
-    print(" 5. Construindo o conjunto de características para ML...")
+    # 5. Features Gold sem campos do resultado da comparação.
+    print(" 5. Construindo as features Gold sem campos de resultado...")
     feature_datasets = {
         "features_municipais": build_feature_store(df_desempenho_metas),
         "features_uf": build_feature_store(df_desempenho_metas_uf),
@@ -383,7 +446,9 @@ else:
         **feature_datasets,
     }
     _write_gold_datasets(gold_datasets)
-    _register_gold_tables()
+    _register_gold_tables(
+        replace_existing=previous_transform_version != GOLD_TRANSFORM_VERSION
+    )
 
     # 7. Geração do Manifesto de Auditoria da Camada Gold no S3
     manifest_content = {
@@ -406,6 +471,8 @@ else:
             "uf": meta_counts["metas_uf"],
             "brasil": meta_counts["metas_brasil"],
         },
+        "input_rows_metas_by_level": meta_input_counts,
+        "meta_matches_by_level": meta_join_metrics,
         "output_rows_features": total_features_rows,
         "output_rows_features_by_level": {
             "municipio": feature_counts["features_municipais"],

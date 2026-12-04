@@ -110,7 +110,7 @@ flowchart LR
 |---|---|---|
 | BigQuery nativo vs. download manual | O Glue lê o dataset `basedosdados.br_inep_avaliacao_alfabetizacao` pelo Spark BigQuery Connector. A escolha evita gerenciar dumps locais e usa o `modified`, a contagem de linhas e `num_bytes` dos metadados para pular versões sem alteração. | O projeto mede e registra dinamicamente o volume de varredura do BigQuery (US$ 6,25/TB) e o tráfego de egress GCP➔AWS (US$ 0,12/GB) via `.env`, consolidando todos os custos no FinOps. |
 | Batch vs. eventos | Batch processa e valida o conjunto Bronze completo/incremental. O caminho de eventos consome arquivos S3 em uma execução sob demanda (`availableNow`), adequada ao teste incremental sem manter workers ativos. | A latência inclui geração, espera pelo acionamento e execução Glue; não é streaming contínuo. Para SLA de segundos ou minutos, avaliar broker e consumidores contínuos, com custo operacional maior. |
-| Duplicidade e entrega de eventos | O processamento usa checkpoints e upsert Delta por chave. Duplicatas dentro do micro-lote são reduzidas pelo evento mais recente (desempate por `event_id`); a chave de upsert evita inserir novamente a mesma entidade/ano. A semântica operacional deve ser tratada como **at-least-once**, não como exactly-once ponta a ponta. | Eventos inválidos interrompem o job (`FAILFAST`/validação explícita); não há quarentena nem DLQ. Corrigir/reprocessar os dados e avaliar checkpoints e chaves antes de uma nova tentativa. |
+| Duplicidade e entrega de eventos | O processamento usa checkpoints e upsert Delta por chave. Duplicatas dentro do micro-lote são reduzidas pelo evento mais recente (desempate por `event_id`); a chave de upsert evita inserir novamente a mesma entidade/ano. A semântica operacional deve ser tratada como **at-least-once**, não como exactly-once ponta a ponta. | Eventos inválidos são isolados em quarentena/DLQ e registrados no relatório de qualidade; eventos válidos do mesmo lote continuam sendo processados. A rotina de reenvio seletivo da quarentena não é automatizada. |
 | Data Lake vs. Data Warehouse | S3 é o armazenamento durável em camadas, usando Parquet/Delta; Glue Catalog registra schemas e locais; Athena pode consultar os dados catalogados. | O Glue Catalog não é um Data Warehouse. Um warehouse como Redshift não foi implantado e só deve ser considerado se houver necessidade de workloads SQL concorrentes, baixa latência ou serving analítico dedicado. |
 | Bronze e preservação histórica | Bronze é particionada por `ref_ano`, `ref_mes` e `ref_dia`. O Spark usa `partitionOverwriteMode=DYNAMIC`: sobrescreve as partições escritas, preservando as demais. Marcadores `source_versions` evitam reler entidades sem mudança. | A retenção de eventos brutos é diferente: a regra Lifecycle do S3 expira `bronze/events_raw_landing/` após o prazo configurado (padrão 7 dias). |
 | Multi-cloud | BigQuery/GCP é a origem publicada já disponível; AWS Glue e S3 são o ambiente de processamento e destino. A chave de serviço GCP é mantida no Secrets Manager para o job. | Todos os custos envolvidos (AWS Glue + GCP Scan + Egress) são consolidados no cabeçalho e na seção FinOps dos relatórios de execução. |
@@ -283,25 +283,26 @@ As medições abaixo consolidam **todos os custos** de execução real em AWS Gl
 | **CUSTO TOTAL DE EXECUÇÃO DO PIPELINE COMPLETO (CICLO)** | — | **0,4711 DPU-h + 258,97 MB BQ/Egress** | — | **US$ 0,239175 / ciclo** | **US$ 7,18 / mês** |
 
 #### Aplicação em IA e prevenção de target leakage
-A Gold disponibiliza Feature Stores por município, UF e Brasil e rótulos derivados do alcance da meta oficial de 80%. Elas são uma  **base para uma futura Fase 3** ; este repositório não implementa treinamento, seleção de modelo ou inferência.
-Para prever o alcance futuro da meta:
+A Gold persiste os dados para a Fase 3 em saídas distintas: `gold_features_*`
+contém variáveis descritivas e chaves; `gold_desempenho_vs_metas*` contém taxa,
+meta, gap e `status_meta` para análise. As tabelas de comparação não devem ser
+usadas diretamente como matriz `X`.
 
-1. Defina o período alvo e construa `y` (`rotulo_alvo`) exclusivamente a partir do resultado futuro.
-2. Separe de `X` o rótulo, a taxa de alfabetização do mesmo período, `gap_para_meta`, o status e qualquer variável calculada com o resultado/meta daquele período.
-3. Use features de períodos anteriores ao alvo; aplique separação temporal de treino/validação/teste e valide também por território quando pertinente.
-4. Faça a transformação de treino sem usar estatísticas do conjunto de teste.
-
-As tabelas atuais contêm taxa, gap, meta e rótulo juntos por conveniência analítica. Portanto, **não devem ser entregues diretamente a um modelo como matriz `X`** sem uma seleção temporal de features e um teste explícito de vazamento.
+A Fase 2 não cria exemplos de treino, não desloca variáveis para `t-1` e não
+define o alvo do modelo. Na Fase 3, o alvo individual `alfabetizado`, a seleção
+de features, a política temporal e a validação do modelo serão definidos no
+dataset de modelagem, evitando incluir como preditores resultados do próprio
+período previsto.
 
 ## Limitações conhecidas e próximos passos
 
 - Os eventos de alunos/metas são sintéticos e voltados a validar o mecanismo. Eles não representam resultados oficiais nem atualização oficial das metas; no snapshot analisado, 2025 e 2026 contêm registros de teste.
 - O consumidor é acionado sob demanda sobre arquivos no S3; não há mensageria contínua, SLA de baixa latência ou escalonamento automático de consumidores.
-- Eventos inválidos fazem a execução falhar; ainda não há DLQ/quarentena e rotina de reenvio seletivo.
-- Os eventos de metas são armazenados em destinos próprios da Silver, mas a Gold ainda não os consome; os comparativos usam 80% fixos.
+- Eventos inválidos são isolados em quarentena/DLQ; a rotina de reenvio seletivo da quarentena ainda não é automatizada.
+- A camada Gold consome as tabelas Silver de metas oficiais por município, UF e Brasil; atualizações de metas precisam estar presentes nesses destinos Silver para participarem dos comparativos.
 - A leitura de fonte oficial é via BigQuery. Bytes escaneados, custo/egress GCP e atualização automática quando a fonte oficial muda precisam ser acompanhados no faturamento da origem.
 - Alarmes CloudWatch não enviam SNS/e-mail. A notificação por SMTP pertence ao orquestrador local e depende de ele estar ativo e configurado.
-- A camada Silver possui o conjunto curado de alunos registrado no catálogo. A criação/catálogo dos destinos Silver de metas por evento ainda deve ser verificada/implementada; não assumir que esses destinos sejam tabelas Glue catalogadas.
+- O job Silver batch registra as tabelas de metas no Glue Catalog. O processador de eventos atualiza os destinos Delta correspondentes; a consulta dessas tabelas deve usar a versão de Athena compatível com Delta Lake.
 - A Feature Store não é um pipeline de ML completo nem impõe sozinha prevenção de target leakage.
 
 ## Evidências e reprodutibilidade
@@ -325,6 +326,19 @@ Os identificadores abaixo permitem localizar as execuções no AWS Glue. Custos 
 | `gold_features_alfabetizacao` | 10.295 |
 
 Na mesma execução Gold, o relatório registrou `gold_indicadores_uf=145`, `gold_indicadores_brasil=9`, 89 linhas de comparativo/Feature Store UF e 4 linhas de comparativo/Feature Store Brasil. As tabelas e artefatos foram atualizados às **2026-11-03 UTC**.
+
+### Validação de eventos e contrato Gold — 2026-12-04 UTC
+
+| Job | Run ID | Resultado observado |
+|---|---|---|
+| `04_events_processor` | `jr_1b7967763f579cf6deebfbd911fecd20982d4dace9141b556fdf082149817ec1` | `SUCCEEDED`; 71 eventos de alunos e 11 eventos de metas válidos; 0 em quarentena |
+| `03_gold_aggregation` pós-eventos | `jr_967cb3a9dfff8043b8f77aba3683202b85bdab2eae8270556ce698cb89048fc2` | `SUCCEEDED`; 3.868.069 linhas Silver lidas; divergência média 0,042% |
+
+As Feature Stores locais foram conferidas sem colunas de taxa, meta, gap,
+status ou `_source`. Os comparativos usaram a coluna anual correspondente;
+eventos com `ano=2024` atualizaram as comparações de 2024 para as chaves com
+indicadores correspondentes. A unicidade da chave Silver `id_aluno + ano` foi
+verificada após a execução, sem duplicatas ou chaves nulas.
 
 Os manifestos correspondentes ficam no bucket configurado nos prefixos `auditoria/bronze/`, `auditoria/silver/`, `auditoria/events/` e `auditoria/gold/`, organizados por `ingestion_date` e `run_id`. Os relatórios Markdown locais são emitidos em `reports/job_executions/`, mas o diretório é ignorado pelo Git; mantenha os IDs e evidências publicados ou registre os relatórios em armazenamento apropriado para auditoria durável.
 

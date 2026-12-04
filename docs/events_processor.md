@@ -17,7 +17,8 @@ Eventos de meta devem usar `event_type="META_UPDATE"` e `meta_alfabetizacao_2030
 Antes de criar o contexto Spark, o processador verifica se há arquivos `.json` na landing zone. Quando não há arquivos novos, grava um manifesto `SKIPPED (No New Events)` e encerra com custo mínimo.
 
 Com dados presentes, a leitura streaming utiliza a opção `mode("PERMISSIVE")` para evitar exceções fatais na desserialização do JSON. Em cada micro-lote (`foreachBatch`), os eventos passam por validação estrita de contrato:
-* **Eventos Válidos:** Prosseguem para deduplicação por janela (`row_number() over (partitionBy id_aluno, ano order by event_time desc)`), enriquecimento de UF e operação de `MERGE INTO` (Upsert) no Delta Lake.
+* **Eventos Válidos de alunos:** São deduplicados por `id_aluno` e `ano`, ordenando por `event_time` decrescente e usando `event_id` decrescente como desempate; depois são enriquecidos com UF e aplicados por `MERGE INTO` (upsert) no Delta Lake.
+* **Eventos Válidos de metas:** São deduplicados e atualizados pelas chaves `id_municipio + ano + rede` (município), `sigla_uf + ano + rede` (UF) ou `ano + rede` (Brasil). A ordenação também usa `event_time` e, em caso de empate, `event_id`.
 * **Eventos Inválidos (DLQ):** Registros com chaves nulas, ausência de proficiência/peso ou valores fora de domínio são isolados e gravados em Parquet na pasta de quarentena:
   * `s3://<bucket>/quarentena/eventos_invalidos/alunos/`
   * `s3://<bucket>/quarentena/eventos_invalidos/metas_{domain}/`
@@ -29,6 +30,9 @@ Com dados presentes, a leitura streaming utiliza a opção `mode("PERMISSIVE")` 
   * `silver/metas_municipio/`
   * `silver/metas_uf/`
   * `silver/metas_brasil/`
+  O `ano` é parte da chave de negócio da meta. A Gold associa uma meta apenas
+  ao indicador do mesmo ano; colunas de metas futuras carregadas em um evento
+  com `ano=2024` não criam, por si só, registros de meta para 2025 ou 2026.
 
 #### Auditoria e Governança
 Cada execução grava dois relatórios de auditoria na nuvem em `auditoria/events/ingestion_date=YYYY-MM-DD/run_id=.../`:

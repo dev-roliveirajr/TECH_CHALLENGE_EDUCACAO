@@ -265,7 +265,49 @@ def test_gold_summary_reports_indicator_and_meta_counts_by_level():
     assert "uf: 2" in summary
     assert "brasil: 1" in summary
     assert summary.count("municipio: 3") == 2
-    assert "redes compatíveis conforme dicionário oficial" in summary
+    assert "Meta pactuada selecionada por ano, rede e geografia" in summary
+
+
+def test_job_report_formats_glue_cost_when_setting_is_a_string(monkeypatch, tmp_path):
+    class FakeGlue:
+        def get_job_run(self, **kwargs):
+            return {
+                "JobRun": {
+                    "JobRunState": "SUCCEEDED",
+                    "ExecutionTime": 3600,
+                    "DPUSeconds": 3600,
+                    "StartedOn": datetime.datetime(
+                        2026, 12, 3, 12, tzinfo=datetime.timezone.utc
+                    ),
+                    "CompletedOn": datetime.datetime(
+                        2026, 12, 3, 13, tzinfo=datetime.timezone.utc
+                    ),
+                }
+            }
+
+    monkeypatch.setattr(
+        report_generator.boto3,
+        "client",
+        lambda service, **kwargs: FakeGlue(),
+    )
+    monkeypatch.setattr(
+        report_generator, "fetch_stdout_cloudwatch_logs", lambda run_id: ""
+    )
+    monkeypatch.setattr(
+        report_generator, "fetch_s3_manifest", lambda *args: (None, None)
+    )
+    monkeypatch.setattr(report_generator, "COST_PER_DPU_HOUR", "0.44")
+
+    report_path = report_generator.generate_job_report(
+        "03_gold_aggregation",
+        "glue-run-id",
+        output_dir=str(tmp_path),
+    )
+
+    assert report_path
+    with open(report_path, encoding="utf-8") as report_file:
+        report = report_file.read()
+    assert "**US$ 0.4400**" in report
 
 
 def test_bronze_summary_does_not_report_metadata_as_s3_row_count():

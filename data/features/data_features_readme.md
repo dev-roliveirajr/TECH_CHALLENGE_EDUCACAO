@@ -17,17 +17,21 @@ As taxas são calculadas diretamente dos microdados com ponderação por
 `peso_aluno`. Os indicadores incluem todas as redes disponíveis.
 
 ### Feature Stores por nível geográfico
-* `gold_features_alfabetizacao.parquet`: features e rótulo-alvo municipais.
-* `gold_features_alfabetizacao_uf.parquet`: features e rótulo-alvo estaduais.
-* `gold_features_alfabetizacao_brasil.parquet`: features e rótulo-alvo nacionais.
+* `gold_features_alfabetizacao.parquet`: variáveis descritivas e chaves municipais.
+* `gold_features_alfabetizacao_uf.parquet`: variáveis descritivas e chaves estaduais.
+* `gold_features_alfabetizacao_brasil.parquet`: variáveis descritivas e chaves nacionais.
 
 ### Comparativos com a meta oficial
 * `gold_desempenho_vs_metas.parquet`: municípios, rede `"3"` (Municipal).
 * `gold_desempenho_vs_metas_uf.parquet`: UFs, rede `"5"` (Pública estadual e municipal).
 * `gold_desempenho_vs_metas_brasil.parquet`: Brasil, rede `"5"`.
 
-Os comparativos contêm `gap_para_meta` e `status_meta`, ambos relativos à meta
-oficial de 80%. Não há meta aspiracional.
+Os comparativos contêm `gap_para_meta` e `status_meta`, calculados contra a meta
+pactuada do ano correspondente. A meta de 80% é a meta de 2030, não um valor
+fixo aplicado a todos os anos.
+
+As tabelas Gold agregam os registros ativos da Silver por chave analítica sem
+separar por `_source`. A proveniência continua registrada na Silver.
 
 ---
 

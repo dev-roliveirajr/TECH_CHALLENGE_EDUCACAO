@@ -14,7 +14,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
-COST_PER_DPU_HOUR = 0.44  # Custo médio da AWS por DPU-Hora no AWS Glue
+COST_PER_DPU_HOUR = float(
+    os.getenv("GLUE_COST_PER_DPU_HOUR_USD", "0.44")
+)  # Custo médio da AWS por DPU-Hora no AWS Glue
 
 glue_client = boto3.client("glue", region_name=AWS_REGION)
 
@@ -42,7 +44,7 @@ def fetch_job_metrics():
 
             # Cálculo do custo de execução
             dpu_hours = dpu_seconds / 3600.0
-            cost_usd = dpu_hours * COST_PER_DPU_HOUR
+            cost_usd = dpu_hours * float(COST_PER_DPU_HOUR)
             total_cost_usd += cost_usd
 
             print(f" Job: {job_name}")

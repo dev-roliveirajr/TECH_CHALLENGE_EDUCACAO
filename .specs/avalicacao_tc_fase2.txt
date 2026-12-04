@@ -1,0 +1,19 @@
+feedback do professor
+
+Oi pessoal, parabéns pela entrega do trabalho, segue a justificativa da nota.
+
+Pontos positivos:
+O deploy por script cria o bucket com bloqueio de acesso público e criptografia, guarda a credencial do GCP no Secrets Manager e configura os jobs, o dashboard e os alarmes. A ingestão consulta os metadados do BigQuery (modified, linhas e bytes) para não reler entidades sem mudança, e cada job grava um manifesto JSON em auditoria/, organizado por run_id. A Silver de alunos usa Delta Lake com upsert por chave. O processador de eventos usa Spark Structured Streaming com checkpoint em S3 e availableNow, deduplica dentro do micro-lote e mede a latência entre event_time e ingested_at. A taxa é ponderada pelo peso_aluno, e a validação cruzada com a taxa publicada ficou em 0,037% de divergência média. Há testes automatizados
+
+Pontos de melhoria
+Video passou de 5m
+A Gold compara a taxa de todos os anos com um F.lit(80.0) fixo, que é a meta de 2030, e não com a meta pactuada de cada ano. Na prática, as três tabelas de meta são ingeridas e tratadas, mas não entram em nenhuma comparação, o que o enunciado avalia como custo sem retorno analítico. Além disso, o status_meta usa um otherwise que marca como “Não Atingiu a Meta” qualquer linha com taxa nula, sem um terceiro estado para quem não tem dado.
+
+Os eventos sintéticos entram na mesma tabela silver/alunos_curado dos dados oficiais e chegam à Gold separados só pelo ano, sem uma coluna de origem que permita filtrá-los com segurança.
+O fluxo de eventos não tem quarentena: um evento inválido derruba o job inteiro, o que vai contra a ideia de isolar o dado ruim e seguir processando.
+
+Na qualidade, a única regra bloqueante é o match ratio de alunos com município, as demais são informativas, e os resultados ficam só nos manifestos e em relatórios locais que estão no .gitignore. Também não há demonstração documentada de uma regra de qualidade barrando a publicação.
+
+Os alarmes do CloudWatch não estão ligados a SNS nem a e-mail, e a notificação depende do SMTP do orquestrador local estar rodando. Como o projeto é multi-cloud, o FinOps precisava medir os bytes faturados no BigQuery e o egress do GCP para a AWS, e só o Glue foi medido. A Feature Store entrega taxa, gap, meta e rótulo na mesma tabela, que é o padrão de vazamento que o enunciado pede para evitar.
+
+Sábado, 14 de Novembro de 2026, às 22h19

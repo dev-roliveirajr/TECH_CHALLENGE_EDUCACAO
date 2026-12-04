@@ -29,7 +29,9 @@ if AWS_ACCOUNT_ID and AWS_ACCOUNT_ID not in S3_BUCKET_NAME:
 else:
     FULL_BUCKET_NAME = S3_BUCKET_NAME
 
-COST_PER_DPU_HOUR = 0.44  # Custo médio AWS Glue G.1X DPU-Hora em USD
+COST_PER_DPU_HOUR = float(
+    os.getenv("GLUE_COST_PER_DPU_HOUR_USD", "0.44")
+)  # Custo médio AWS Glue G.1X DPU-Hora em USD
 
 
 def _as_utc(value):
@@ -255,7 +257,7 @@ def _build_gold_summary(manifest_data: dict):
 | **Comparativos de Metas (Município/UF/Brasil)** | **{out_metas}** | {meta_breakdown or "Comparação com a meta oficial de 80%"} |
 | **Feature Stores (Município/UF/Brasil)** | **{out_feat}** | {feature_breakdown or "Registros gravados nos conjuntos de características"} |
 | **Validação Cruzada (Microdado vs. Inep)** | **{cv_status}** | Batimento da taxa recalculada vs. oficial |
-| **Meta Oficial de Referência** | **{meta_ref}** | Meta de 2030; redes compatíveis conforme dicionário oficial |
+| **Meta Oficial de Referência** | **{meta_ref}** | Meta pactuada selecionada por ano, rede e geografia |
 | **Destinos S3 Gold** | {destinations} | Localização dos conjuntos de saída |
 """
     return title, content
@@ -414,7 +416,7 @@ def generate_job_report(
         dpu_hours = (
             dpu_seconds / 3600.0 if dpu_seconds else (execution_time / 3600.0) * 2.0
         )
-        glue_cost_usd = dpu_hours * COST_PER_DPU_HOUR
+        glue_cost_usd = dpu_hours * float(COST_PER_DPU_HOUR)
 
         logs_text = fetch_stdout_cloudwatch_logs(run_id)
         manifest_data, manifest_key = fetch_s3_manifest(
@@ -456,7 +458,9 @@ def generate_job_report(
             "%Y%m%d_%H%M%S"
         )
 
-        gcp_cost_str = f"US$ {gcp_finops_cost:.6f}" if gcp_finops_cost > 0 else "US$ 0.000000"
+        gcp_cost_str = (
+            f"US$ {gcp_finops_cost:.6f}" if gcp_finops_cost > 0 else "US$ 0.000000"
+        )
 
         report_content = f"""#  Relatório de Execução do Job: `{job_name}`
 
