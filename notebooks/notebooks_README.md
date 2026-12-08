@@ -1,7 +1,17 @@
-# Notebooks de análise exploratória
+# Notebooks de inspeção e análise exploratória
 
-Os notebooks exploram os datasets Parquet gerados pela camada Gold e
-sincronizados para `data/features/`.
+Os notebooks incluem a inspeção dos schemas Parquet da camada Bronze e a
+análise exploratória dos datasets Gold sincronizados para `data/features/`.
+
+## Inspeção dos schemas Bronze
+
+O notebook `inspect_bronze_schemas.ipynb` imprime o schema das oito entidades
+Bronze diretamente dos prefixos S3 e inclui uma célula opcional para medir a
+correspondência e as chaves duplicadas dos três joins atuais da Silver. Ele usa
+as credenciais AWS e o bucket definidos no `.env`.
+
+Abra `notebooks/inspect_bronze_schemas.ipynb` no VS Code ou Jupyter e execute
+as células na ordem. O kernel deve usar o ambiente `.venv` do projeto.
 
 ## Como executar
 

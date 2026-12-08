@@ -76,6 +76,7 @@ BRONZE_BASE_PATH = f"s3://{S3_BUCKET}/bronze"
 AUDIT_BASE_PATH = "auditoria/bronze"
 SOURCE_STATE_PREFIX = f"{AUDIT_BASE_PATH}/source_versions"
 AWS_REGION = os.getenv("AWS_DEFAULT_REGION", os.getenv("AWS_REGION", "us-east-1"))
+S3_CLIENT = boto3.client("s3", region_name=AWS_REGION)
 SECRET_NAME = os.getenv(
     "GCP_BIGQUERY_KEY_SECRET_NAME", "pipeline-educacao/gcp/bigquery"
 )
@@ -92,6 +93,21 @@ FINOPS_GCP_EGRESS_COST_USD_PER_GB = float(
 
 # Identificação de origem do dado ingerido
 SOURCE_DATA = "basededados_bigquery"
+dataset_inep = "basedosdados.br_inep_avaliacao_alfabetizacao"
+dataset_distritos_br = "basedosdados.br_bd_diretorios_brasil"
+
+ENTITY_TABLES = {
+    "alunos": f"{dataset_inep}.alunos",
+    "uf": f"{dataset_inep}.uf",
+    "municipio": f"{dataset_inep}.municipio",
+    "meta_alfabetizacao_brasil": f"{dataset_inep}.meta_alfabetizacao_brasil",
+    "meta_alfabetizacao_uf": f"{dataset_inep}.meta_alfabetizacao_uf",
+    "meta_alfabetizacao_municipio": f"{dataset_inep}.meta_alfabetizacao_municipio",
+    "dicionario": f"{dataset_inep}.dicionario",
+    "diretorios_brasil_municipio": f"{dataset_distritos_br}.municipio",
+}
+
+ENTITIES = list(ENTITY_TABLES)
 
 
 def calculate_finops_metrics(num_bytes):
@@ -204,20 +220,6 @@ if gcp_secret_dict:
 else:
     raise RuntimeError("Credenciais GCP não foram carregadas.")
 
-s3_client = boto3.client("s3", region_name=AWS_REGION)
-
-DATASET_BQ = "basedosdados.br_inep_avaliacao_alfabetizacao"
-
-ENTITIES = [
-    "alunos",
-    "uf",
-    "municipio",
-    "meta_alfabetizacao_brasil",
-    "meta_alfabetizacao_uf",
-    "meta_alfabetizacao_municipio",
-    "dicionario",
-]
-
 
 def load_bigquery_table(table_id):
     """Carrega a tabela do BigQuery via Spark Connector."""
@@ -258,7 +260,7 @@ def _parse_source_modified(value):
 def _read_entity_state(entity):
     state_key = f"{SOURCE_STATE_PREFIX}/{entity}.json"
     try:
-        response = s3_client.get_object(Bucket=S3_BUCKET, Key=state_key)
+        response = S3_CLIENT.get_object(Bucket=S3_BUCKET, Key=state_key)
     except ClientError as error:
         error_code = str(error.response.get("Error", {}).get("Code", ""))
         if error_code in {"404", "NoSuchKey", "NotFound"}:
@@ -330,7 +332,7 @@ def _entity_state_has_data(entity, state):
     }
     while True:
         try:
-            response = s3_client.list_objects_v2(**request)
+            response = S3_CLIENT.list_objects_v2(**request)
         except ClientError as error:
             raise RuntimeError(
                 f"Não foi possível verificar os dados Bronze da entidade '{entity}'."
@@ -355,7 +357,7 @@ def _entity_state_has_data(entity, state):
 def _write_entity_state(entity, state):
     state_key = f"{SOURCE_STATE_PREFIX}/{entity}.json"
     try:
-        s3_client.put_object(
+        S3_CLIENT.put_object(
             Bucket=S3_BUCKET,
             Key=state_key,
             Body=json.dumps(state, indent=2, ensure_ascii=False).encode("utf-8"),
@@ -367,9 +369,10 @@ def _write_entity_state(entity, state):
         ) from error
 
 
-def _source_version_matches(state, modified_at, num_rows, num_bytes):
+def _source_version_matches(state, modified_at, num_rows, num_bytes, table_id):
     return (
-        state["source_modified_at"] == modified_at
+        state.get("table_id") == table_id
+        and state["source_modified_at"] == modified_at
         and state["bq_rows"] == num_rows
         and state["source_num_bytes"] == num_bytes
     )
@@ -377,7 +380,7 @@ def _source_version_matches(state, modified_at, num_rows, num_bytes):
 
 def process_entity(entity):
     """Processa a ingestão de uma entidade com particionamento por data."""
-    table_id = f"{DATASET_BQ}.{entity}"
+    table_id = ENTITY_TABLES[entity]
     print(
         f"\n [Entidade {entity.upper()}] Checando metadados no BigQuery: '{table_id}'..."
     )
@@ -406,7 +409,7 @@ def process_entity(entity):
         if (
             previous_state
             and _source_version_matches(
-                previous_state, source_modified_at, num_rows, num_bytes
+                previous_state, source_modified_at, num_rows, num_bytes, table_id
             )
             and _entity_state_has_data(entity, previous_state)
         ):
@@ -414,6 +417,7 @@ def process_entity(entity):
             prev_finops = previous_state.get("finops", finops)
             return {
                 "entity": entity,
+                "table_id": table_id,
                 "source": SOURCE_DATA,
                 "bq_rows": previous_state["bq_rows"],
                 "s3_rows": None,
@@ -489,6 +493,7 @@ def process_entity(entity):
         print(f"   [{entity.upper()}] Gravação Bronze concluída ({rows_str} | Custo FinOps: US$ {finops['total_cost_usd']:.6f}).")
         return {
             "entity": entity,
+            "table_id": table_id,
             "source": SOURCE_DATA,
             "bq_rows": num_rows,
             "s3_rows": None,
@@ -581,7 +586,7 @@ def main():
     }
 
     try:
-        s3_client.put_object(
+        S3_CLIENT.put_object(
             Bucket=S3_BUCKET,
             Key=manifest_key,
             Body=json.dumps(manifest_payload, indent=2, ensure_ascii=False).encode(

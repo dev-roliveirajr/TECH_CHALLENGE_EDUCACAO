@@ -124,6 +124,7 @@ if not run_id:
 ingestion_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
 
 S3_BUCKET = os.getenv("S3_BUCKET_NAME")
+STUDENT_REFERENCE_CACHE = None
 if not S3_BUCKET and HAS_GLUE:
     try:
         args_s3 = getResolvedOptions(sys.argv, ["S3_BUCKET_NAME"])
@@ -284,6 +285,56 @@ processed_metas_by_domain = {"municipio": 0, "uf": 0, "brasil": 0}
 latency_stats = {"avg_sec": 0.0, "min_sec": 0.0, "max_sec": 0.0}
 
 
+def _student_contract_helpers():
+    try:
+        from quality_lib import (
+            build_municipality_geography_lookup,
+            project_curated_students,
+            standardize_dictionary_fields,
+        )
+    except ImportError:
+        from common.quality_lib import (
+            build_municipality_geography_lookup,
+            project_curated_students,
+            standardize_dictionary_fields,
+        )
+
+    return (
+        build_municipality_geography_lookup,
+        project_curated_students,
+        standardize_dictionary_fields,
+    )
+
+
+def _load_student_reference_data():
+    global STUDENT_REFERENCE_CACHE
+    if STUDENT_REFERENCE_CACHE is not None:
+        return STUDENT_REFERENCE_CACHE
+
+    if LOCAL_MODE:
+        dictionary_path = os.path.join("data", "bronze", "dicionario")
+        municipality_path = os.path.join(SILVER_PATH, "dim_municipio")
+    else:
+        dictionary_path = f"s3://{S3_BUCKET}/bronze/dicionario/"
+        municipality_path = f"{SILVER_PATH}dim_municipio/"
+
+    try:
+        dictionary = spark.read.option("basePath", dictionary_path).parquet(
+            dictionary_path
+        )
+        municipality = spark.read.format("delta").load(municipality_path)
+    except Exception as error:
+        raise RuntimeError(
+            "Não foi possível carregar o dicionário Bronze e a dimensão "
+            "silver_dim_municipio necessários para enriquecer eventos de alunos."
+        ) from error
+
+    build_geography_lookup, _, _ = _student_contract_helpers()
+    municipality_geography = build_geography_lookup(municipality)
+    STUDENT_REFERENCE_CACHE = (dictionary, municipality_geography)
+    return STUDENT_REFERENCE_CACHE
+
+
 def process_alunos_batch(df_batch, batch_id):
     """Callback para cada micro-lote de alunos consumido via Structured Streaming com Quarentena/DLQ."""
     global processed_alunos_valid_count, processed_alunos_quarantine_count
@@ -293,7 +344,9 @@ def process_alunos_batch(df_batch, batch_id):
         print(f"  └─  Micro-lote {batch_id} vazio; nenhum registro para processar.")
         return
 
-    print(f"\n  └─  Micro-lote {batch_id} (Alunos): {total_batch_raw:,} registros lidos da Landing Zone.")
+    print(
+        f"\n  └─  Micro-lote {batch_id} (Alunos): {total_batch_raw:,} registros lidos da Landing Zone."
+    )
 
     # -------------------------------------------------------------------------
     # ISOLAMENTO DE REGISTROS INVÁLIDOS (SISTEMA DE QUARENTENA / DLQ)
@@ -328,14 +381,17 @@ def process_alunos_batch(df_batch, batch_id):
     valid_count = df_valid.count()
 
     if quarantine_count > 0:
-        print(f"  ⚠️  [QUARENTENA / DLQ] {quarantine_count:,} registros de alunos inválidos identificados.")
+        print(
+            f"  ⚠️  [QUARENTENA / DLQ] {quarantine_count:,} registros de alunos inválidos identificados."
+        )
         alunos_quarantine_target = (
             os.path.join(QUARANTINE_PATH, "alunos")
             if LOCAL_MODE
             else f"{QUARANTINE_PATH}alunos/"
         )
         df_quarantine = df_invalid.withColumn(
-            "_quarantine_reason", F.lit("Campos obrigatórios ausentes ou fora do domínio do contrato")
+            "_quarantine_reason",
+            F.lit("Campos obrigatórios ausentes ou fora do domínio do contrato"),
         ).withColumn("_quarantined_at", F.current_timestamp())
 
         df_quarantine.write.mode("append").parquet(alunos_quarantine_target)
@@ -343,10 +399,14 @@ def process_alunos_batch(df_batch, batch_id):
         processed_alunos_quarantine_count += quarantine_count
 
     if valid_count == 0:
-        print(f"  └─ Micro-lote {batch_id}: 0 registros válidos restantes após quarentena.")
+        print(
+            f"  └─ Micro-lote {batch_id}: 0 registros válidos restantes após quarentena."
+        )
         return
 
-    print(f"  └─ Micro-lote {batch_id}: {valid_count:,} registros válidos em processamento.")
+    print(
+        f"  └─ Micro-lote {batch_id}: {valid_count:,} registros válidos em processamento."
+    )
 
     # Garantia do rótulo de proveniência de streaming
     df_valid = df_valid.withColumn(
@@ -395,70 +455,6 @@ def process_alunos_batch(df_batch, batch_id):
     print(f"     ├─ Mínima: {latency_stats['min_sec']} segundos")
     print(f"     └─ Máxima: {latency_stats['max_sec']} segundos")
 
-    # Derivação da Sigla UF via IBGE se não estiver presente
-    if "sigla_uf" not in df_valid.columns and "id_municipio" in df_valid.columns:
-        ibge_uf_map = F.create_map(
-            [
-                F.lit("11"),
-                F.lit("RO"),
-                F.lit("12"),
-                F.lit("AC"),
-                F.lit("13"),
-                F.lit("AM"),
-                F.lit("14"),
-                F.lit("RR"),
-                F.lit("15"),
-                F.lit("PA"),
-                F.lit("16"),
-                F.lit("AP"),
-                F.lit("17"),
-                F.lit("TO"),
-                F.lit("21"),
-                F.lit("MA"),
-                F.lit("22"),
-                F.lit("PI"),
-                F.lit("23"),
-                F.lit("CE"),
-                F.lit("24"),
-                F.lit("RN"),
-                F.lit("25"),
-                F.lit("PB"),
-                F.lit("26"),
-                F.lit("PE"),
-                F.lit("27"),
-                F.lit("AL"),
-                F.lit("28"),
-                F.lit("SE"),
-                F.lit("29"),
-                F.lit("BA"),
-                F.lit("31"),
-                F.lit("MG"),
-                F.lit("32"),
-                F.lit("ES"),
-                F.lit("33"),
-                F.lit("RJ"),
-                F.lit("35"),
-                F.lit("SP"),
-                F.lit("41"),
-                F.lit("PR"),
-                F.lit("42"),
-                F.lit("SC"),
-                F.lit("43"),
-                F.lit("RS"),
-                F.lit("50"),
-                F.lit("MS"),
-                F.lit("51"),
-                F.lit("MT"),
-                F.lit("52"),
-                F.lit("GO"),
-                F.lit("53"),
-                F.lit("DF"),
-            ]
-        )
-        df_valid = df_valid.withColumn(
-            "sigla_uf", ibge_uf_map[F.substring(F.col("id_municipio"), 1, 2)]
-        )
-
     # Adicionar Colunas de Partição e Controle do Ingestion
     if "_ingested_at" not in df_valid.columns:
         if "event_time" in df_valid.columns:
@@ -475,11 +471,30 @@ def process_alunos_batch(df_batch, batch_id):
 
     df_valid = (
         df_valid.withColumn("_processed_silver_at", F.current_timestamp())
-        .withColumn("ref_ano", F.col("ano").cast("int"))
+        .withColumn("ref_ano", F.year(F.col("_event_time_ts")).cast("int"))
         .withColumn("ref_mes", F.month(F.col("_event_time_ts")))
         .withColumn("ref_dia", F.dayofmonth(F.col("_event_time_ts")))
-        .fillna({"ref_mes": 11, "ref_dia": 1})
     )
+    _, project_students, standardize_fields = _student_contract_helpers()
+    dictionary, municipality_geography = _load_student_reference_data()
+    df_valid = standardize_fields(
+        df_valid,
+        dictionary,
+        source_table="alunos",
+        columns=[
+            "rede",
+            "serie",
+            "alfabetizado",
+            "preenchimento_caderno",
+            "presenca",
+        ],
+    )
+    df_valid = df_valid.join(
+        municipality_geography,
+        on="id_municipio",
+        how="left",
+    )
+    df_valid = project_students(df_valid)
 
     # Operação de MERGE INTO (Upsert) no Delta Lake Silver Unificado
     silver_target_path = f"{SILVER_PATH}alunos_curado/"
@@ -564,8 +579,12 @@ def process_metas_batch(df_batch, batch_id, domain):
         | (F.col("meta_alfabetizacao_2030") != 80.0)
     )
 
-    if territory_key: 
-        invalid_condition = invalid_condition | F.col(territory_key).isNull() | (F.trim(F.col(territory_key)) == "")
+    if territory_key:
+        invalid_condition = (
+            invalid_condition
+            | F.col(territory_key).isNull()
+            | (F.trim(F.col(territory_key)) == "")
+        )
 
     df_invalid = df_batch.filter(invalid_condition)
     df_valid = df_batch.filter(~invalid_condition)
@@ -574,14 +593,17 @@ def process_metas_batch(df_batch, batch_id, domain):
     valid_count = df_valid.count()
 
     if quarantine_count > 0:
-        print(f"  ⚠️  [QUARENTENA / DLQ] {quarantine_count:,} eventos de metas ({domain}) inválidos isolados.")
+        print(
+            f"  ⚠️  [QUARENTENA / DLQ] {quarantine_count:,} eventos de metas ({domain}) inválidos isolados."
+        )
         metas_quarantine_target = (
             os.path.join(QUARANTINE_PATH, f"metas_{domain}")
             if LOCAL_MODE
             else f"{QUARANTINE_PATH}metas_{domain}/"
         )
         df_quarantine = df_invalid.withColumn(
-            "_quarantine_reason", F.lit(f"Evento de meta inválido para o domínio '{domain}'")
+            "_quarantine_reason",
+            F.lit(f"Evento de meta inválido para o domínio '{domain}'"),
         ).withColumn("_quarantined_at", F.current_timestamp())
 
         df_quarantine.write.mode("append").parquet(metas_quarantine_target)
@@ -770,7 +792,9 @@ print(
 print(
     f" PROCESSAMENTO DE EVENTOS DE METAS : {processed_metas_valid_count:,} válidos | {processed_metas_quarantine_count:,} em quarentena."
 )
-print(f"Concluído. Total lido: {total_processed:,} | Válidos salvos na Silver: {total_valid:,}.")
+print(
+    f"Concluído. Total lido: {total_processed:,} | Válidos salvos na Silver: {total_valid:,}."
+)
 print("=" * 75)
 
 manifest_data = {
@@ -806,13 +830,18 @@ quality_report_data = {
             "observed_valid": total_valid,
             "observed_quarantine": total_quarantine,
             "quarantine_ratio_percent": round(
-                (total_quarantine / float(total_processed) * 100.0) if total_processed > 0 else 0.0, 2
+                (
+                    (total_quarantine / float(total_processed) * 100.0)
+                    if total_processed > 0
+                    else 0.0
+                ),
+                2,
             ),
             "source": "events_raw_landing",
             "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "detail": f"{total_quarantine} eventos com inconsistência foram isolados na quarentena sem interromper o pipeline."
+            "detail": f"{total_quarantine} eventos com inconsistência foram isolados na quarentena sem interromper o pipeline.",
         }
-    ]
+    ],
 }
 
 if not LOCAL_MODE and HAS_BOTO3:
@@ -847,6 +876,7 @@ if not LOCAL_MODE and HAS_BOTO3:
             "ingestion_date": ingestion_date,
             "status": "SUCCEEDED",
             "total_events_processed": total_valid,
+            "silver_dim_municipio_s3_prefix": f"{SILVER_PATH}dim_municipio/",
             "message": "Atualização incremental via Streaming Events integrada à Camada Silver.",
         }
         silver_manifest_key = f"auditoria/silver/ingestion_date={ingestion_date}/run_id={run_id}/manifest.json"
@@ -865,7 +895,9 @@ else:
         json.dump(manifest_data, f, indent=2)
     with open(os.path.join(AUDIT_PATH, f"quality_report_{run_id}.json"), "w") as f:
         json.dump(quality_report_data, f, indent=2)
-    print(f" [Auditoria Eventos] Manifesto e Relatório de Qualidade salvos localmente em: {AUDIT_PATH}")
+    print(
+        f" [Auditoria Eventos] Manifesto e Relatório de Qualidade salvos localmente em: {AUDIT_PATH}"
+    )
 
     if total_valid > 0:
         silver_audit_dir = "data/auditoria/silver/"
@@ -876,6 +908,9 @@ else:
             "ingestion_date": ingestion_date,
             "status": "SUCCEEDED",
             "total_events_processed": total_valid,
+            "silver_dim_municipio_s3_prefix": os.path.join(
+                SILVER_PATH, "dim_municipio"
+            ),
             "message": "Atualização incremental via Streaming Events.",
         }
         with open(os.path.join(silver_audit_dir, f"manifest_{run_id}.json"), "w") as f:

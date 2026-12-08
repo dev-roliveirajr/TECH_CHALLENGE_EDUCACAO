@@ -21,6 +21,7 @@ from gold_aggregation import (
     GOLD_TRANSFORM_VERSION,
     aggregate_indicators,
     aggregate_public_indicators,
+    attach_official_municipal_rates,
     build_feature_store,
     compare_to_official_target,
     should_skip_gold_processing,
@@ -55,6 +56,7 @@ if not S3_BUCKET:
 
 # Definição dos caminhos no S3
 SILVER_PATH = f"s3://{S3_BUCKET}/silver/alunos_curado/"
+SILVER_MUNICIPALITY_DIM_PATH = f"s3://{S3_BUCKET}/silver/dim_municipio/"
 GOLD_PATH = f"s3://{S3_BUCKET}/gold/"
 AUDIT_PATH = f"s3://{S3_BUCKET}/auditoria/gold/"
 
@@ -141,6 +143,36 @@ def _read_silver_dataset():
     except Exception as error:
         raise RuntimeError(
             f" Falha ao carregar dados curados da Camada Silver: {str(error)}"
+        ) from error
+
+
+def _read_silver_municipality_dimension():
+    print(
+        "  Lendo a dimensão municipal da Camada Silver em: "
+        f"{SILVER_MUNICIPALITY_DIM_PATH}"
+    )
+    try:
+        try:
+            return spark.read.format("delta").load(SILVER_MUNICIPALITY_DIM_PATH)
+        except Exception as delta_error:
+            try:
+                dataframe = spark.read.parquet(SILVER_MUNICIPALITY_DIM_PATH)
+                print(
+                    "  └─  Dimensão municipal lida como Parquet "
+                    f"(Delta indisponível: {delta_error})."
+                )
+                return dataframe
+            except Exception as parquet_error:
+                raise RuntimeError(
+                    "Falha ao carregar a dimensão municipal Silver em "
+                    f"{SILVER_MUNICIPALITY_DIM_PATH}; leitura Delta: {delta_error}; "
+                    f"leitura Parquet: {parquet_error}"
+                ) from parquet_error
+    except RuntimeError:
+        raise
+    except Exception as error:
+        raise RuntimeError(
+            "Falha ao carregar a dimensão municipal da Camada Silver."
         ) from error
 
 
@@ -317,6 +349,7 @@ if should_skip_gold_processing(
 else:
     # 1. Leitura do Dataset Curado da Camada Silver
     df_silver, total_silver_rows = _read_silver_dataset()
+    df_municipality_dimension = _read_silver_municipality_dimension()
 
     # 2. Agregação ponderada por chave analítica, sem separar por proveniência.
     print(" 2. Calculando indicadores ponderados municipais, estaduais e nacionais...")
@@ -325,7 +358,7 @@ else:
     ).withColumn("rede", F.col("rede").cast("string"))
 
     df_indicadores_mun = aggregate_indicators(
-        df_avaliados,
+        attach_official_municipal_rates(df_avaliados, df_municipality_dimension),
         ["id_municipio", "sigla_uf", "ano", "rede", "serie"],
         "taxa_alfabetizacao_municipio",
     )

@@ -13,7 +13,7 @@ FEATURE_COLUMNS = [
     "media_proficiencia_simples",
 ]
 
-GOLD_TRANSFORM_VERSION = "2026-12-annual-target-source-agnostic-v4"
+GOLD_TRANSFORM_VERSION = "2026-12-silver-municipality-dimension-v5"
 
 
 def aggregate_indicators(
@@ -63,6 +63,61 @@ def aggregate_indicators(
             indicators = indicators.withColumn(column, F.lit(None).cast("string"))
 
     return indicators
+
+
+def attach_official_municipal_rates(students, municipality_dimension):
+    """Adds published municipality rates from the Silver dimension for validation."""
+    join_keys = ["id_municipio", "ano", "rede", "serie"]
+    required_student_columns = set(join_keys)
+    required_dimension_columns = {
+        *join_keys,
+        "taxa_alfabetizacao_municipio",
+    }
+    missing_student_columns = required_student_columns - set(students.columns)
+    missing_dimension_columns = required_dimension_columns - set(
+        municipality_dimension.columns
+    )
+    if missing_student_columns or missing_dimension_columns:
+        raise ValueError(
+            "Colunas ausentes para associar taxas municipais oficiais: "
+            f"alunos={sorted(missing_student_columns)}, "
+            f"dimensão={sorted(missing_dimension_columns)}."
+        )
+    if "taxa_alfabetizacao_municipio" in students.columns:
+        raise ValueError(
+            "Os alunos já contêm 'taxa_alfabetizacao_municipio'; "
+            "a taxa oficial deve vir somente da dimensão Silver."
+        )
+
+    normalized_students = (
+        students.withColumn("id_municipio", F.col("id_municipio").cast("string"))
+        .withColumn("ano", F.col("ano").cast("int"))
+        .withColumn("rede", F.col("rede").cast("string"))
+        .withColumn("serie", F.col("serie").cast("int"))
+    )
+    official_rates = municipality_dimension.select(
+        F.col("id_municipio").cast("string").alias("id_municipio"),
+        F.col("ano").cast("int").alias("ano"),
+        F.col("rede").cast("string").alias("rede"),
+        F.col("serie").cast("int").alias("serie"),
+        F.col("taxa_alfabetizacao_municipio")
+        .cast("double")
+        .alias("taxa_alfabetizacao_municipio"),
+    )
+    duplicate_key = (
+        official_rates.groupBy(*join_keys)
+        .count()
+        .filter(F.col("count") > 1)
+        .limit(1)
+        .first()
+    )
+    if duplicate_key:
+        raise ValueError(
+            "A dimensão municipal possui mais de uma taxa oficial para a chave "
+            f"{join_keys}: {duplicate_key.asDict()}."
+        )
+
+    return normalized_students.join(official_rates, on=join_keys, how="left")
 
 
 def aggregate_public_indicators(students, group_columns):

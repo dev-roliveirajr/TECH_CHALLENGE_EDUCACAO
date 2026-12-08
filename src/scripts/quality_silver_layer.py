@@ -23,15 +23,21 @@ from delta.tables import DeltaTable
 
 # Importando a biblioteca de qualidade enviada via --extra-py-files
 from quality_lib import (
+    add_source_update_date,
     check_join_ratio,
     deduplicate_by_window,
+    build_municipality_geography_lookup,
+    enrich_municipality_dimension,
+    persist_quality_report,
+    project_curated_students,
+    quality_check_result,
+    standardize_dictionary_fields,
 )
 from manifest_lib import (
     get_latest_approved_silver_manifest,
     get_latest_bronze_manifest,
     validate_bronze_manifest,
 )
-from quality_lib import persist_quality_report, quality_check_result
 
 sc = SparkContext()
 glueContext = GlueContext(sc)
@@ -72,7 +78,7 @@ if not S3_BUCKET:
 
 JOIN_THRESHOLD = float(os.getenv("JOIN_MATCH_THRESHOLD", "95.0"))
 BLOCK_ON_FAILURE = os.getenv("BLOCK_ON_QUALITY_FAILURE", "true").lower() == "true"
-SILVER_TRANSFORM_VERSION = "2026-11-official-inputs-v2"
+SILVER_TRANSFORM_VERSION = "2026-12-dimensional-student-contract-v4"
 try:
     silver_options = getResolvedOptions(
         sys.argv,
@@ -96,6 +102,7 @@ BLOCK_ON_FAILURE = (
 BRONZE_PATH = f"s3://{S3_BUCKET}/bronze/"
 SILVER_PATH = f"s3://{S3_BUCKET}/silver/"
 output_path = f"{SILVER_PATH}alunos_curado/"
+municipality_dimension_output_path = f"{SILVER_PATH}dim_municipio/"
 target_output_paths = {
     "municipio": f"{SILVER_PATH}metas_municipio/",
     "uf": f"{SILVER_PATH}metas_uf/",
@@ -120,6 +127,7 @@ table_names = [
     "meta_alfabetizacao_uf",
     "meta_alfabetizacao_municipio",
     "dicionario",
+    "diretorios_brasil_municipio",
 ]
 
 print(" 1. Carregando o manifesto Bronze mais recente.")
@@ -251,6 +259,18 @@ def _deduplicate_tables(tables, duplicate_keys):
     print(" 3. Deduplicação das tabelas com chaves repetidas.")
     print("#" * 75 + "\n")
     for name, key_columns in duplicate_keys.items():
+        if name == "diretorios_brasil_municipio":
+            raise ValueError(
+                "A entidade 'diretorios_brasil_municipio' deve ter "
+                "id_municipio único; não é seguro deduplicar essa dimensão."
+            )
+        if name == "dicionario":
+            print(
+                "Mantendo as linhas originais de 'dicionario' para validar "
+                "mapeamentos duplicados ou conflitantes."
+            )
+            continue
+
         print(f"\nAplicando Deduplicação na Tabela {name}...")
         raw_dataframe = tables[name]
         initial_count = raw_dataframe.count()
@@ -349,6 +369,13 @@ def _drop_bronze_metadata(dataframe):
     return dataframe
 
 
+def _drop_partition_columns(dataframe):
+    partition_columns = ["ref_ano", "ref_mes", "ref_dia"]
+    return dataframe.drop(
+        *[column for column in partition_columns if column in dataframe.columns]
+    )
+
+
 def _rename_existing_columns(dataframe, rename_map):
     for old_column, new_column in rename_map.items():
         if old_column in dataframe.columns:
@@ -357,74 +384,68 @@ def _rename_existing_columns(dataframe, rename_map):
 
 
 def _prepare_dimensions(tables):
-    municipio = _drop_bronze_metadata(tables["municipio"])
-    uf = _drop_bronze_metadata(tables["uf"])
-    meta_municipio = _drop_bronze_metadata(tables["meta_alfabetizacao_municipio"])
+    municipio = add_source_update_date(tables["municipio"])
+    municipio = _drop_partition_columns(municipio)
+    directory = _drop_bronze_metadata(tables["diretorios_brasil_municipio"])
 
-    # Padronização de de-para para a coluna 'rede' na dimensão de metas (Texto -> Código Numérico Inep/Saeb)
-    rede_map = F.create_map(
-        [
-            F.lit("Municipal"),
-            F.lit("3"),
-            F.lit("Estadual"),
-            F.lit("2"),
-            F.lit("Federal"),
-            F.lit("1"),
-            F.lit("Pública"),
-            F.lit("5"),
-        ]
-    )
-    meta_municipio = meta_municipio.withColumn(
-        "rede", F.coalesce(rede_map[F.col("rede")], F.col("rede"))
+    municipio = enrich_municipality_dimension(
+        municipio,
+        directory,
+        {
+            "nome": "nome_municipio",
+            "capital_uf": "capital_uf",
+            "ddd": "ddd",
+            "sigla_uf": "sigla_uf",
+            "nome_uf": "nome_uf",
+            "nome_regiao": "nome_regiao",
+            "amazonia_legal": "amazonia_legal",
+            "centroide": "centroide",
+        },
     )
 
     municipio_rename = {
         "taxa_alfabetizacao": "taxa_alfabetizacao_municipio",
         "media_portugues": "media_portugues_municipio",
     }
-    uf_rename = {
-        "taxa_alfabetizacao": "taxa_alfabetizacao_uf",
-        "media_portugues": "media_portugues_uf",
-    }
-    for level, destination in (("municipio", municipio_rename), ("uf", uf_rename)):
-        for index in range(9):
-            destination[f"proporcao_aluno_nivel_{index}"] = (
-                f"proporcao_aluno_nivel_{index}_{level}"
-            )
-
-    meta_rename = {
-        "taxa_alfabetizacao": "taxa_alfabetizacao_meta_mun",
-        "percentual_participacao": "percentual_participacao_meta_mun",
-        "nivel_alfabetizacao": "nivel_alfabetizacao_meta_mun",
-    }
-    return (
-        _rename_existing_columns(municipio, municipio_rename),
-        _rename_existing_columns(uf, uf_rename),
-        _rename_existing_columns(meta_municipio, meta_rename),
-    )
+    for index in range(9):
+        municipio_rename[f"proporcao_aluno_nivel_{index}"] = (
+            f"proporcao_aluno_nivel_{index}_municipio"
+        )
+    return _rename_existing_columns(municipio, municipio_rename)
 
 
 def _join_and_check_quality(tables):
-    students = _derive_student_uf(tables["alunos"])
-    municipality, uf, meta_municipality = _prepare_dimensions(tables)
+    students = tables["alunos"]
+    municipality = _prepare_dimensions(tables)
     print("\n" + "#" * 75)
-    print(" 5. Executando JOIN relacional.")
+    print(" 5. Enriquecendo alunos com a geografia municipal.")
     print("#" * 75 + "\n")
-    municipality = municipality.withColumn(
-        "_municipio_match_key", F.col("id_municipio")
+    geography = build_municipality_geography_lookup(municipality).select(
+        F.col("id_municipio").alias("_municipality_dimension_id"),
+        "sigla_uf",
+        "nome_municipio",
     )
     joined = (
         students.join(
-            municipality,
-            on=["id_municipio", "ano", "rede", "serie"],
+            geography,
+            students["id_municipio"] == F.col("_municipality_dimension_id"),
             how="left",
         )
-        .join(uf, on=["sigla_uf", "ano", "rede", "serie"], how="left")
-        .join(
-            meta_municipality,
-            on=["id_municipio", "ano", "rede"],
-            how="left",
-        )
+        .withColumn("_municipio_match_key", F.col("_municipality_dimension_id"))
+        .drop("_municipality_dimension_id")
+    )
+    dictionary = _drop_bronze_metadata(tables["dicionario"])
+    joined = standardize_dictionary_fields(
+        joined,
+        dictionary,
+        source_table="alunos",
+        columns=[
+            "rede",
+            "serie",
+            "alfabetizado",
+            "preenchimento_caderno",
+            "presenca",
+        ],
     )
     print("\n" + "#" * 75)
     print(" 6. Verificando a taxa de correspondência do JOIN...")
@@ -436,7 +457,7 @@ def _join_and_check_quality(tables):
         threshold_percent=JOIN_THRESHOLD,
         raise_on_failure=BLOCK_ON_FAILURE,
     )
-    return joined.drop("_municipio_match_key"), match_ratio, metrics
+    return joined.drop("_municipio_match_key"), municipality, match_ratio, metrics
 
 
 def _persist_curated_dataset(dataframe):
@@ -460,16 +481,36 @@ def _persist_curated_dataset(dataframe):
         )
 
     if DeltaTable.isDeltaTable(spark, output_path):
-        print(
-            " Tabela Delta existente detectada. Executando MERGE INTO "
-            "(Upsert por id_aluno + ano)..."
-        )
+        print(" Tabela Delta existente detectada. Validando o esquema antes do upsert.")
         delta_target = DeltaTable.forPath(spark, output_path)
-        delta_target.alias("target").merge(
-            source=dataframe.alias("source"),
-            condition="target.id_aluno = source.id_aluno AND target.ano = source.ano",
-        ).whenMatchedUpdateAll().whenNotMatchedInsertAll().execute()
-        print("  Operação MERGE INTO executada com sucesso na tabela Delta Silver!")
+        target_schema = [
+            (field.name, field.dataType.simpleString())
+            for field in delta_target.toDF().schema.fields
+        ]
+        source_schema = [
+            (field.name, field.dataType.simpleString())
+            for field in dataframe.schema.fields
+        ]
+        if target_schema != source_schema:
+            existing = delta_target.toDF()
+            streaming_rows = (
+                existing.filter(F.col("_source") == F.lit("streaming_event")).count()
+                if "_source" in existing.columns
+                else 0
+            )
+            print(
+                " O esquema Delta será refeito a partir da Bronze oficial. "
+                f"Registros streaming substituídos nesta migração: {streaming_rows:,}."
+            )
+            dataframe.write.format("delta").mode("overwrite").option(
+                "overwriteSchema", "true"
+            ).save(output_path)
+        else:
+            delta_target.alias("target").merge(
+                source=dataframe.alias("source"),
+                condition="target.id_aluno = source.id_aluno AND target.ano = source.ano",
+            ).whenMatchedUpdateAll().whenNotMatchedInsertAll().execute()
+            print("  Operação MERGE INTO executada com sucesso na tabela Delta Silver!")
     else:
         print(" Criando nova Tabela Delta Silver inicial...")
         dataframe.write.format("delta").mode("overwrite").option(
@@ -492,6 +533,27 @@ def _persist_curated_dataset(dataframe):
         f" Tabela Silver registrada no Glue Data Catalog: "
         f"{GLUE_DATABASE_NAME}.silver_alunos_curado"
     )
+
+
+def _persist_municipality_dimension(dataframe):
+    print(
+        f" Persistindo a dimensão municipal enriquecida em: "
+        f"{municipality_dimension_output_path}"
+    )
+    dataframe.write.format("delta").mode("overwrite").option(
+        "overwriteSchema", "true"
+    ).save(municipality_dimension_output_path)
+    try:
+        spark.sql(
+            f"CREATE TABLE IF NOT EXISTS `{GLUE_DATABASE_NAME}`."
+            f"silver_dim_municipio "
+            f"USING DELTA LOCATION '{municipality_dimension_output_path}'"
+        )
+    except Exception as catalog_error:
+        raise RuntimeError(
+            "Não foi possível registrar a dimensão municipal no Glue Data Catalog "
+            f"('{GLUE_DATABASE_NAME}.silver_dim_municipio')."
+        ) from catalog_error
 
 
 def _persist_official_targets(targets):
@@ -522,6 +584,7 @@ def _save_silver_manifest(
     metrics,
     match_ratio,
     output_rows,
+    municipality_dimension_rows,
     target_counts,
     quality_report_uri,
 ):
@@ -542,6 +605,8 @@ def _save_silver_manifest(
             "silver_s3_prefix": output_path,
             "silver_transform_version": SILVER_TRANSFORM_VERSION,
             "official_student_s3_prefix": output_path,
+            "silver_dim_municipio_s3_prefix": municipality_dimension_output_path,
+            "silver_dim_municipio_rows": municipality_dimension_rows,
             "official_target_s3_prefixes": target_output_paths,
             "official_target_rows_by_level": target_counts,
             "source_manifest": bronze_manifest.get("manifest_s3_uri"),
@@ -592,6 +657,12 @@ if (
         "official_target_s3_prefixes": latest_approved_silver[
             "official_target_s3_prefixes"
         ],
+        "silver_dim_municipio_s3_prefix": latest_approved_silver.get(
+            "silver_dim_municipio_s3_prefix", municipality_dimension_output_path
+        ),
+        "silver_dim_municipio_rows": latest_approved_silver.get(
+            "silver_dim_municipio_rows"
+        ),
         "silver_transform_version": SILVER_TRANSFORM_VERSION,
         "official_target_rows_by_level": latest_approved_silver.get(
             "official_target_rows_by_level"
@@ -625,6 +696,7 @@ else:
     TABLE_KEYS = {
         "alunos": ["id_aluno", "id_municipio", "id_escola", "ano", "rede", "serie"],
         "municipio": ["id_municipio", "ano", "rede", "serie"],
+        "diretorios_brasil_municipio": ["id_municipio"],
         "uf": ["sigla_uf", "ano", "rede", "serie"],
         "meta_alfabetizacao_brasil": ["ano", "rede"],
         "meta_alfabetizacao_uf": ["sigla_uf", "ano", "rede"],
@@ -648,11 +720,18 @@ else:
     print("#" * 75 + "\n")
 
     # 4. Limpeza, padronização, JOIN relacional e validação de qualidade.
-    df_joined, match_ratio, metrics = _join_and_check_quality(tables)
+    df_joined, df_municipality_dimension, match_ratio, metrics = (
+        _join_and_check_quality(tables)
+    )
 
     # Timestamp de processamento da camada Silver
     df_joined = df_joined.withColumn("_processed_silver_at", F.current_timestamp())
+    df_joined = project_curated_students(df_joined)
+    df_municipality_dimension = df_municipality_dimension.withColumn(
+        "_ingested_at", F.col("_ingested_at").cast("timestamp")
+    ).withColumn("_processed_silver_at", F.current_timestamp())
     output_rows = df_joined.count()
+    municipality_dimension_rows = df_municipality_dimension.count()
 
     target_sources = {
         "municipio": "meta_alfabetizacao_municipio",
@@ -666,9 +745,15 @@ else:
         "uf": ["sigla_uf", "ano", "rede"],
         "brasil": ["ano", "rede"],
     }
+    target_dictionary_tables = {
+        "municipio": "municipio",
+        "uf": "uf",
+        "brasil": "uf",
+    }
 
     try:
         targets_cleaned = {}
+        dictionary = _drop_bronze_metadata(tables["dicionario"])
         for level, source_name in target_sources.items():
             df_raw = tables[source_name]
 
@@ -687,6 +772,13 @@ else:
 
             # 2. Remove metadados exclusivos da Bronze após a deduplicação
             df_clean = _drop_bronze_metadata(df_dedup)
+            df_clean = standardize_dictionary_fields(
+                df_clean,
+                dictionary,
+                source_table=target_dictionary_tables[level],
+                columns=["rede"],
+                input_aliases={"Pública": "5"},
+            )
 
             # 3. Adiciona origem e carimbo de data/hora Silver
             df_clean = df_clean.withColumn("_source", F.lit(SOURCE_DATA))
@@ -764,12 +856,14 @@ else:
         )
     quality_report_uri = f"s3://{S3_BUCKET}/{quality_report_key}"
 
+    _persist_municipality_dimension(df_municipality_dimension)
     _persist_curated_dataset(df_joined)
     _persist_official_targets(targets_cleaned)
     _save_silver_manifest(
         metrics,
         match_ratio,
         output_rows,
+        municipality_dimension_rows,
         target_counts,
         quality_report_uri,
     )

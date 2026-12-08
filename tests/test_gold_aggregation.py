@@ -9,6 +9,7 @@ from common.gold_aggregation import (
     GOLD_TRANSFORM_VERSION,
     aggregate_indicators,
     aggregate_public_indicators,
+    attach_official_municipal_rates,
     build_feature_store,
     compare_to_official_target,
     should_skip_gold_processing,
@@ -191,6 +192,67 @@ def test_aggregation_combines_sources_for_the_same_business_group(spark):
     assert row["total_alunos_avaliados"] == 2
     assert row["taxa_alfabetizacao_recalculada"] == 50.0
     assert "_source" not in indicators.columns
+
+
+def test_official_municipal_rates_are_joined_from_the_silver_dimension(spark):
+    students = spark.createDataFrame(
+        [
+            ("1", "AA", 2024, 3, 2, 700.0, 1.0, 1),
+            ("1", "AA", 2024, 3, 2, 800.0, 1.0, 0),
+        ],
+        [
+            "id_municipio",
+            "sigla_uf",
+            "ano",
+            "rede",
+            "serie",
+            "proficiencia",
+            "peso_aluno",
+            "alfabetizado",
+        ],
+    )
+    municipality_dimension = spark.createDataFrame(
+        [("1", 2024, "3", "2", 70.0)],
+        [
+            "id_municipio",
+            "ano",
+            "rede",
+            "serie",
+            "taxa_alfabetizacao_municipio",
+        ],
+    )
+
+    joined = attach_official_municipal_rates(students, municipality_dimension)
+    indicators = aggregate_indicators(
+        joined,
+        ["id_municipio", "sigla_uf", "ano", "rede", "serie"],
+        "taxa_alfabetizacao_municipio",
+    )
+
+    row = indicators.first()
+    assert row["total_alunos_avaliados"] == 2
+    assert row["taxa_alfabetizacao_oficial_inep"] == 70.0
+    assert row["taxa_alfabetizacao_recalculada"] == 50.0
+
+
+def test_official_municipal_rate_join_rejects_duplicate_dimension_keys(spark):
+    students = spark.createDataFrame(
+        [("1", 2024, 3, 2)],
+        ["id_municipio", "ano", "rede", "serie"],
+    )
+    municipality_dimension = spark.createDataFrame(
+        [("1", 2024, "3", "2", 70.0), ("1", 2024, "3", "2", 71.0)],
+        [
+            "id_municipio",
+            "ano",
+            "rede",
+            "serie",
+            "taxa_alfabetizacao_municipio",
+        ],
+    )
+
+    with pytest.raises(ValueError, match="mais de uma taxa oficial"):
+        attach_official_municipal_rates(students, municipality_dimension)
 
 
 def test_public_indicators_combine_state_and_municipal_networks_by_weight(

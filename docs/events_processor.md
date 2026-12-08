@@ -17,7 +17,7 @@ Eventos de meta devem usar `event_type="META_UPDATE"` e `meta_alfabetizacao_2030
 Antes de criar o contexto Spark, o processador verifica se há arquivos `.json` na landing zone. Quando não há arquivos novos, grava um manifesto `SKIPPED (No New Events)` e encerra com custo mínimo.
 
 Com dados presentes, a leitura streaming utiliza a opção `mode("PERMISSIVE")` para evitar exceções fatais na desserialização do JSON. Em cada micro-lote (`foreachBatch`), os eventos passam por validação estrita de contrato:
-* **Eventos Válidos de alunos:** São deduplicados por `id_aluno` e `ano`, ordenando por `event_time` decrescente e usando `event_id` decrescente como desempate; depois são enriquecidos com UF e aplicados por `MERGE INTO` (upsert) no Delta Lake.
+* **Eventos Válidos de alunos:** São deduplicados por `id_aluno` e `ano`, ordenando por `event_time` decrescente e usando `event_id` decrescente como desempate; depois são normalizados pelo dicionário Bronze, enriquecidos com `sigla_uf` e `nome_municipio` da dimensão Silver e aplicados por `MERGE INTO` (upsert) no Delta Lake.
 * **Eventos Válidos de metas:** São deduplicados e atualizados pelas chaves `id_municipio + ano + rede` (município), `sigla_uf + ano + rede` (UF) ou `ano + rede` (Brasil). A ordenação também usa `event_time` e, em caso de empate, `event_id`.
 * **Eventos Inválidos (DLQ):** Registros com chaves nulas, ausência de proficiência/peso ou valores fora de domínio são isolados e gravados em Parquet na pasta de quarentena:
   * `s3://<bucket>/quarentena/eventos_invalidos/alunos/`
@@ -25,7 +25,7 @@ Com dados presentes, a leitura streaming utiliza a opção `mode("PERMISSIVE")` 
   Cada registro em quarentena recebe as colunas de auditoria `_quarantine_reason` e `_quarantined_at`.
 
 #### Persistência na Silver Unificada
-* **Alunos:** Eventos válidos são consolidados diretamente na tabela Delta Lake unificada `silver/alunos_curado/`, preservando a marcação `_source = "streaming_event"`. O processador mede a latência real de trânsito (`ingested_at - event_time`) e grava estatísticas (média, mínima e máxima em segundos).
+* **Alunos:** Eventos válidos são consolidados diretamente na tabela Delta Lake unificada `silver/alunos_curado/`, preservando `_source = "streaming_event"` e o contrato de colunas de [`silver_alunos_curado`](./quality_silver_layer.md#saídas-e-execução-sem-alterações). `sigla_uf` e `nome_municipio` vêm de `silver_dim_municipio`; as descrições categóricas vêm do dicionário Bronze. O processador mede a latência real de trânsito (`ingested_at - event_time`) e grava estatísticas (média, mínima e máxima em segundos).
 * **Metas:** Eventos válidos são persistidos nas tabelas Delta harmonizadas da Silver:
   * `silver/metas_municipio/`
   * `silver/metas_uf/`

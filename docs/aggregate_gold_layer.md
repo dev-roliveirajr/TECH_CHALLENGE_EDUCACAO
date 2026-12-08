@@ -1,7 +1,8 @@
 # Camada Gold
 
 O job `aggregate_gold_layer.py` lê o snapshot curado de alunos em
-`silver/alunos_curado/` e calcula indicadores ponderados por município, UF e
+`silver/alunos_curado/` e a dimensão municipal enriquecida em
+`silver/dim_municipio/`. Calcula indicadores ponderados por município, UF e
 Brasil. Os indicadores são agregados pela chave analítica de negócio, sem
 separar os registros pelo valor de proveniência `_source`. A Silver mantém a
 proveniência dos registros ativos após os upserts.
@@ -12,6 +13,10 @@ São considerados alunos com proficiência e peso amostral informados. Para cada
 grupo, a taxa recalculada é:
 
 `100 * soma(peso_aluno dos alfabetizados) / soma(peso_aluno)`
+
+Os dados oficiais usados na validação cruzada municipal vêm de
+`taxa_alfabetizacao_municipio` em `silver_dim_municipio`; essa métrica não é
+duplicada em cada linha de `silver_alunos_curado`.
 
 Os indicadores descritivos preservam as redes existentes. Para o comparativo
 público de UF e Brasil, o job agrega as redes Estadual (`"2"`) e Municipal
@@ -86,7 +91,7 @@ Cada dataset é gravado em Parquet no S3 e registrado no Glue Data Catalog:
 | `gold_features_alfabetizacao_brasil` | `gold/gold_features_alfabetizacao_brasil/` | Features descritivas nacionais, sem resultados de comparação |
 
 O manifesto em `auditoria/gold/` registra a versão da transformação
-(`2026-12-annual-target-source-agnostic-v4`), as contagens, a validação cruzada
+(`2026-12-silver-municipality-dimension-v5`), as contagens, a validação cruzada
 e os prefixos publicados. Uma mudança nessa versão força a reconstrução dos
 datasets e a atualização das definições no Glue Data Catalog, mesmo quando a
 Silver estiver inalterada. A atualização do catálogo preserva os arquivos

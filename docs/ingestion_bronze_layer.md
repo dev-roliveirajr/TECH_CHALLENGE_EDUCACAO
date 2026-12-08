@@ -1,6 +1,6 @@
 # Especificação Técnica de Ingestão — Camada Bronze (Raw Data)
 
-Este documento apresenta a arquitetura e as decisões de engenharia do pipeline de ingestão da **Camada Bronze**. O pipeline extrai dados sobre alfabetização da **Base dos Dados (GCP BigQuery)** e os persiste no **Amazon S3** por meio do **AWS Glue**.
+Este documento apresenta a arquitetura e as decisões de engenharia do pipeline de ingestão da **Camada Bronze**. O pipeline extrai dados sobre alfabetização e diretórios territoriais da **Base dos Dados (GCP BigQuery)** e os persiste no **Amazon S3** por meio do **AWS Glue**.
 
 ---
 
@@ -8,15 +8,18 @@ Este documento apresenta a arquitetura e as decisões de engenharia do pipeline 
 
 No modelo de **Arquitetura Medalhão**, a **Camada Bronze (Raw Data)** recebe os dados de origem no Data Lake sem aplicar transformações de negócio. As gravações são particionadas pela data de modificação da tabela; uma nova gravação na mesma data substitui essa partição, enquanto partições de outras datas são mantidas.
 
-O pipeline consome o dataset `basedosdados.br_inep_avaliacao_alfabetizacao`, composto por sete entidades:
+O pipeline consome sete entidades do dataset `basedosdados.br_inep_avaliacao_alfabetizacao` e também a tabela `basedosdados.br_bd_diretorios_brasil.municipio`:
 *   **Microdados Individuais de Alunos (alunos)**: Registros no nível de estudante contendo proficiência, presença, preenchimento de caderno, indicador de alfabetizado e peso amostral.
 *   **Indicadores Territoriais e de Rede (municipio e uf)**: Desempenho e taxa de alfabetização agregados por município, estado, ano, série e rede de ensino.
 *   **Trajetórias e Metas de Alfabetização (meta_alfabetizacao_brasil, meta_alfabetizacao_uf e meta_alfabetizacao_municipio)**: Séries históricas e pactuações anuais de metas (2024 a 2030) nos âmbitos federal, estadual e municipal.
 *   **Dicionário de Dados e Categóricos (dicionario)**: Mapeamento oficial e de-para de códigos, redes de ensino, condições de presença e variáveis categóricas das avaliações do Inep.
+*   **Diretórios territoriais (`diretorios_brasil_municipio`)**: Cadastro de municípios ingerido separadamente dos indicadores municipais do Inep. A amostra exibe identificadores municipais e territoriais, nome do município, informação de capital, códigos e nomes de divisões territoriais, DDD, dados da UF (`id_uf`, `sigla_uf`, `nome_uf`), indicador `amazonia` e campo `centroide` com valores apresentados como `POINT(...)`. Os cabeçalhos da imagem estão truncados; os nomes completos, tipos e semântica das colunas devem ser confirmados no esquema do BigQuery.
+
+O script mantém um nome lógico de entidade distinto do identificador completo da tabela BigQuery. Assim, a tabela de diretórios é gravada em `bronze/diretorios_brasil_municipio/`, enquanto os indicadores permanecem em `bronze/municipio/`.
 
 ##### Rotulagem Nativa de Linhagem e Convenção Contratual (_source)
 Para garantir a rastreabilidade nativa de dados entre cargas em lote e eventos em tempo real sem a necessidade de criar tabelas separadas ou redundâncias na arquitetura, o script injeta em cada registro lido do BigQuery a coluna nativa `_source` com o valor padronizado:
-*   `_source = 'batch_bigquery'`: Identifica todos os registros oriundos da ingestão em lote da Base dos Dados no BigQuery.
+*   `_source = 'basededados_bigquery'`: Identifica todos os registros oriundos da ingestão em lote da Base dos Dados no BigQuery.
 *   `_source = 'streaming_event'`: Identifica os registros simulados via eventos em tempo real oriundos da Landing Zone de streaming.
 
 ---
@@ -28,8 +31,10 @@ A solução integra serviços do **Google Cloud Platform (GCP)** e da **Amazon W
 ```text
 +-----------------------------------------------------------------------------------+
 |                            ORIGEM: GCP BIGQUERY                                   |
-|               Dataset: basedosdados.br_inep_avaliacao_alfabetizacao               |
-| [alunos] [municipio] [uf] [meta_brasil] [meta_uf] [meta_municipio] [dicionario]   |
+| basedosdados.br_inep_avaliacao_alfabetizacao (7 tabelas)                         |
+| basedosdados.br_bd_diretorios_brasil.municipio                                    |
+| [alunos] [municipio] [uf] [meta_brasil] [meta_uf] [meta_municipio] [dicionario] |
+| [diretorios_brasil_municipio]                                                    |
 +-----------------------------------------------------------------------------------+
                                           |
                                           | Spark BigQuery Connector (RAM / Base64)
@@ -39,7 +44,7 @@ A solução integra serviços do **Google Cloud Platform (GCP)** e da **Amazon W
 |  * AWS Secrets Manager: Recuperação de credenciais JSON In-Memory (RAM)           |
 |  * PySpark + AQE: Leitura paralela em memória e cálculo dinâmico de partições     |
 |  * Métricas FinOps Multi-Cloud: Cálculo BQ Scan + Egress GCP -> AWS              |
-|  * Rastreabilidade: Injeção do rótulo nativo _source='batch_bigquery'            |
+|  * Rastreabilidade: Injeção do rótulo nativo _source='basededados_bigquery'      |
 |  * Checagem de Idempotência: Comparação table_meta.modified vs. S3 Prefix         |
 |  * Trava Anti-Colisão: Verificação preventiva de atributos de auditoria           |
 +-----------------------------------------------------------------------------------+
@@ -106,9 +111,9 @@ A chave de conta de serviço (*Service Account*) do GCP fica armazenada de forma
 
 ## 4. Idempotência, Incrementalidade e Auditoria com Manifestos (`manifest.json`)
 
-Para evitar leituras completas desnecessárias, o pipeline consulta os metadados da tabela no BigQuery e compara `modified` com um marcador de conclusão salvo no S3 para cada entidade. A tabela só é lida pelo conector quando não há marcador nem evidência válida de uma ingestão anterior, a versão do BigQuery é mais recente ou os arquivos esperados não estão disponíveis no prefixo registrado.
+Para evitar leituras completas desnecessárias, o pipeline consulta os metadados da tabela no BigQuery e compara `modified`, a contagem de linhas, o tamanho em bytes e o identificador completo `table_id` com um marcador de conclusão salvo no S3 para cada entidade. A tabela só é lida pelo conector quando não há marcador, a origem configurada mudou, a versão do BigQuery é mais recente ou os arquivos esperados não estão disponíveis no prefixo registrado.
 
-O marcador fica em `auditoria/bronze/source_versions/<entidade>.json` e só é atualizado depois que a gravação Parquet termina. Se o job falhar antes dessa atualização, a próxima execução tenta novamente. Manifestos antigos registram apenas a data da partição, não a versão exata da tabela; por isso, a primeira execução após essa mudança lê a tabela uma vez para estabelecer o marcador com o `modified` exato. Nas execuções seguintes, sem versão mais recente no BigQuery, a tabela não é lida pelo conector.
+O marcador fica em `auditoria/bronze/source_versions/<entidade>.json` e só é atualizado depois que a gravação Parquet termina. Ele registra também o `table_id` de origem; um marcador sem esse campo ou associado a outra tabela não corresponde à configuração atual e provoca uma nova leitura. Se o job falhar antes da atualização do marcador, a próxima execução tenta novamente. Nas execuções seguintes, sem mudança na origem ou na versão BigQuery, a tabela não é lida pelo conector.
 
 ```text
                        +-----------------------------------+
@@ -157,7 +162,7 @@ O marcador fica em `auditoria/bronze/source_versions/<entidade>.json` e só é a
 4.  **Trava Anti-Colisão de Colunas**:
     Antes do enriquecimento, o script valida proativamente se o esquema de origem contém atributos com nomes idênticos às colunas de auditoria (`_ingested_at`, `_source`, `ref_ano`, `ref_mes`, `ref_dia`).
 5.  **Contrato de Lote via Manifesto de Auditoria Enriquecido (`manifest.json`)**:
-    Ao término do processamento, o Glue salva o manifesto em: `s3://<bucket>/auditoria/bronze/ingestion_date=YYYY-MM-DD/run_id=<JOB_RUN_ID>/manifest.json`.
+    Ao término do processamento, o Glue salva o manifesto em: `s3://<bucket>/auditoria/bronze/ingestion_date=YYYY-MM-DD/run_id=<JOB_RUN_ID>/manifest.json`. As métricas de cada entidade incluem seu `table_id` BigQuery, identificando precisamente a origem mesmo quando tabelas de datasets distintos têm o mesmo nome.
 
 ---
 
@@ -210,7 +215,7 @@ $$\text{Custo Total da Camada (USD)} = \text{Custo Computacional AWS Glue} + \te
 
 ## 7. Entidades processadas
 
-O job processa as seguintes tabelas do dataset `basedosdados.br_inep_avaliacao_alfabetizacao`:
+O job processa oito entidades. As sete primeiras vêm de `basedosdados.br_inep_avaliacao_alfabetizacao`; a última vem de `basedosdados.br_bd_diretorios_brasil`:
 
 | Entidade | Conteúdo |
 |---|---|
@@ -221,12 +226,13 @@ O job processa as seguintes tabelas do dataset `basedosdados.br_inep_avaliacao_a
 | `meta_alfabetizacao_uf` | Metas estaduais de alfabetização. |
 | `meta_alfabetizacao_municipio` | Metas municipais de alfabetização. |
 | `dicionario` | Descrições de variáveis e códigos categóricos. |
+| `diretorios_brasil_municipio` | Cadastro territorial municipal, com informações de município, divisões regionais, UF, DDD, indicador `amazonia` e centroide geográfico (`centroide`). |
 
 ---
 
 ## 8. Resumo do processamento
 
-* As sete entidades são particionadas pela data de modificação da fonte.
+* As oito entidades são particionadas pela data de modificação da respectiva tabela de origem.
 * Metadados do BigQuery são comparados com marcadores de ingestão no S3 antes da leitura dos dados.
 * Um manifesto JSON registra o resultado da ingestão para consumo pelas camadas seguintes.
 * As credenciais do GCP são obtidas do AWS Secrets Manager durante a execução.

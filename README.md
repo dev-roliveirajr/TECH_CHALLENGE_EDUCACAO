@@ -76,8 +76,8 @@ flowchart LR
 
 ### Fluxo batch
 
-1. `01_bronze_ingestion` consulta metadados das sete entidades do BigQuery e lê pelo conector Spark BigQuery quando detecta uma versão nova ou dados ausentes.
-2. `02_silver_processing` lê os prefixos validados pelo manifesto Bronze, aplica padronização, deduplicação, enriquecimentos e joins. O conjunto curado de alunos é Delta Lake em `silver/alunos_curado/`.
+1. `01_bronze_ingestion` consulta metadados das oito entidades do BigQuery e lê pelo conector Spark BigQuery quando detecta uma versão nova ou dados ausentes.
+2. `02_silver_processing` lê os prefixos validados pelo manifesto Bronze, aplica padronização e deduplicação, publica a dimensão municipal enriquecida em `silver/dim_municipio/` e o fato curado de alunos em `silver/alunos_curado/`.
 3. `03_gold_aggregation` agrega indicadores municipais, de UF e nacionais, constrói comparativos e Feature Stores e registra as tabelas Gold no Glue Data Catalog.
 4. O orquestrador baixa e consolida os arquivos Gold em `data/features/` para análise local.
 
