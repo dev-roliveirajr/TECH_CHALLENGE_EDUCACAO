@@ -14,6 +14,9 @@ grupo, a taxa recalculada é:
 
 `100 * soma(peso_aluno dos alfabetizados) / soma(peso_aluno)`
 
+`total_alunos_alfabetizados` conta, nesse mesmo conjunto de alunos avaliados,
+as linhas cujo campo `alfabetizado` é `"Sim"`, `"1"` ou `"true"`.
+
 Os dados oficiais usados na validação cruzada municipal vêm de
 `taxa_alfabetizacao_municipio` em `silver_dim_municipio`; essa métrica não é
 duplicada em cada linha de `silver_alunos_curado`.
@@ -43,6 +46,16 @@ O campo `ano` da linha Silver também faz parte da chave do join. Uma linha de
 meta com `ano = 2024` não atende a um indicador de 2025, mesmo que contenha
 `meta_alfabetizacao_2025`; para comparar 2025, é necessário um registro de meta
 com `ano = 2025`, além da geografia e rede correspondentes.
+
+`gold_indicadores_municipais` também inclui as metas anuais e de 2030, os gaps
+em pontos percentuais (`taxa_alfabetizacao_recalculada - meta`) e os status
+correspondentes: `meta_alfabetizacao_ano`, `meta_alfabetizacao_2030`,
+`gap_meta_ano_pp`, `status_meta_ano`, `gap_meta_2030_pp` e
+`status_meta_2030`. Metas e gaps são preenchidos para a rede municipal
+(`rede = "3"`); nas demais redes ficam nulos. Os status são calculados para
+todas as redes a partir da taxa e da meta: sem taxa resulta em
+`"Sem Resultado Calculado"`; com taxa e sem meta, em `"Sem Meta Cadastrada"`.
+`total_alunos_alfabetizados` é mantido para todas as redes.
 
 Não há fallback para uma meta fixa, para a meta de 2030 ou para a taxa publicada.
 Se a tabela for lida corretamente, mas não houver meta para a chave/ano, a meta
@@ -91,7 +104,7 @@ Cada dataset é gravado em Parquet no S3 e registrado no Glue Data Catalog:
 | `gold_features_alfabetizacao_brasil` | `gold/gold_features_alfabetizacao_brasil/` | Features descritivas nacionais, sem resultados de comparação |
 
 O manifesto em `auditoria/gold/` registra a versão da transformação
-(`2026-12-silver-municipality-dimension-v5`), as contagens, a validação cruzada
+(`2026-12-municipal-indicator-status-fallback-v7`), as contagens, a validação cruzada
 e os prefixos publicados. Uma mudança nessa versão força a reconstrução dos
 datasets e a atualização das definições no Glue Data Catalog, mesmo quando a
 Silver estiver inalterada. A atualização do catálogo preserva os arquivos

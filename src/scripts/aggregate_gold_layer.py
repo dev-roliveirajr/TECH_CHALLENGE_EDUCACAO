@@ -21,6 +21,7 @@ from gold_aggregation import (
     GOLD_TRANSFORM_VERSION,
     aggregate_indicators,
     aggregate_public_indicators,
+    attach_municipal_meta_indicators,
     attach_official_municipal_rates,
     build_feature_store,
     compare_to_official_target,
@@ -415,6 +416,12 @@ else:
     df_desempenho_metas = compare_to_official_target(
         df_indicadores_mun, "3", df_metas_mun_silver, "id_municipio"
     )
+    df_indicadores_mun = attach_municipal_meta_indicators(
+        df_indicadores_mun,
+        df_desempenho_metas,
+    )
+    indicator_datasets["indicadores_municipais"] = df_indicadores_mun
+
     df_desempenho_metas_uf = compare_to_official_target(
         df_indicadores_uf_public, "5", df_metas_uf_silver, "sigla_uf"
     )

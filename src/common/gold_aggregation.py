@@ -13,7 +13,7 @@ FEATURE_COLUMNS = [
     "media_proficiencia_simples",
 ]
 
-GOLD_TRANSFORM_VERSION = "2026-12-silver-municipality-dimension-v5"
+GOLD_TRANSFORM_VERSION = "2026-12-municipal-indicator-status-fallback-v7"
 
 
 def aggregate_indicators(
@@ -31,6 +31,12 @@ def aggregate_indicators(
                 F.col("peso_aluno"),
             ).otherwise(0)
         ).alias("soma_peso_alfabetizados"),
+        F.sum(
+            F.when(
+                F.lower(F.col("alfabetizado").cast("string")).isin("sim", "1", "true"),
+                F.lit(1),
+            ).otherwise(F.lit(0))
+        ).alias("total_alunos_alfabetizados"),
         F.avg("proficiencia").alias("media_proficiencia_simples"),
     ]
     if official_rate_column and official_rate_column in students.columns:
@@ -209,6 +215,24 @@ def _validate_unique_meta_keys(meta_frame, join_keys):
         )
 
 
+def _target_status_expression(rate_column, target_column):
+    return (
+        F.when(
+            F.col(rate_column).isNull(),
+            F.lit("Sem Resultado Calculado"),
+        )
+        .when(
+            F.col(target_column).isNull(),
+            F.lit("Sem Meta Cadastrada"),
+        )
+        .when(
+            F.col(rate_column) >= F.col(target_column),
+            F.lit("Atingiu a Meta"),
+        )
+        .otherwise(F.lit("Não Atingiu a Meta"))
+    )
+
+
 def compare_to_official_target(indicators, target_network, df_metas, geographic_key):
     """
     Compara o desempenho com a meta pactuada do mesmo ano, rede e geografia.
@@ -272,21 +296,88 @@ def compare_to_official_target(indicators, target_network, df_metas, geographic_
         )
         .withColumn(
             "status_meta",
-            F.when(
-                F.col("taxa_alfabetizacao_recalculada").isNull(),
-                F.lit("Sem Resultado Calculado"),
-            )
-            .when(
-                F.col("meta_ano_vigente").isNull(),
-                F.lit("Sem Meta Cadastrada"),
-            )
-            .when(
-                F.col("taxa_alfabetizacao_recalculada") >= F.col("meta_ano_vigente"),
-                F.lit("Atingiu a Meta"),
-            )
-            .otherwise(F.lit("Não Atingiu a Meta")),
+            _target_status_expression(
+                "taxa_alfabetizacao_recalculada",
+                "meta_ano_vigente",
+            ),
         )
         .withColumn("_created_gold_at", F.current_timestamp())
+    )
+
+
+def attach_municipal_meta_indicators(indicators, municipal_comparison):
+    """Adds municipal targets and target statuses to all municipal indicator rows."""
+    join_keys = ["id_municipio", "sigla_uf", "ano", "rede", "serie"]
+    required_comparison_columns = {
+        *join_keys,
+        "taxa_alfabetizacao_recalculada",
+        "meta_ano_vigente",
+        "meta_pactuada_2030",
+        "gap_para_meta",
+    }
+    required_indicator_columns = {
+        *join_keys,
+        "taxa_alfabetizacao_recalculada",
+        "total_alunos_alfabetizados",
+    }
+    missing_indicator_columns = required_indicator_columns - set(indicators.columns)
+    missing_comparison_columns = required_comparison_columns - set(
+        municipal_comparison.columns
+    )
+    if missing_indicator_columns or missing_comparison_columns:
+        raise ValueError(
+            "Colunas ausentes para adicionar metas aos indicadores municipais: "
+            f"indicadores={sorted(missing_indicator_columns)}, "
+            f"comparação={sorted(missing_comparison_columns)}."
+        )
+
+    output_columns = {
+        "meta_alfabetizacao_ano",
+        "meta_alfabetizacao_2030",
+        "gap_meta_ano_pp",
+        "status_meta_ano",
+        "gap_meta_2030_pp",
+        "status_meta_2030",
+    }
+    overlapping_columns = output_columns & set(indicators.columns)
+    if overlapping_columns:
+        raise ValueError(
+            "Os indicadores já contêm colunas reservadas às metas municipais: "
+            f"{sorted(overlapping_columns)}."
+        )
+
+    comparison = municipal_comparison.withColumn(
+        "gap_meta_2030_pp",
+        F.when(
+            F.col("taxa_alfabetizacao_recalculada").isNotNull()
+            & F.col("meta_pactuada_2030").isNotNull(),
+            F.round(
+                F.col("taxa_alfabetizacao_recalculada") - F.col("meta_pactuada_2030"),
+                2,
+            ),
+        ).otherwise(F.lit(None).cast("double")),
+    )
+
+    municipal_targets = comparison.select(
+        *join_keys,
+        F.col("meta_ano_vigente").alias("meta_alfabetizacao_ano"),
+        F.col("meta_pactuada_2030").alias("meta_alfabetizacao_2030"),
+        F.col("gap_para_meta").alias("gap_meta_ano_pp"),
+        "gap_meta_2030_pp",
+    )
+    enriched = indicators.join(municipal_targets, on=join_keys, how="left")
+    return enriched.withColumn(
+        "status_meta_ano",
+        _target_status_expression(
+            "taxa_alfabetizacao_recalculada",
+            "meta_alfabetizacao_ano",
+        ),
+    ).withColumn(
+        "status_meta_2030",
+        _target_status_expression(
+            "taxa_alfabetizacao_recalculada",
+            "meta_alfabetizacao_2030",
+        ),
     )
 
 

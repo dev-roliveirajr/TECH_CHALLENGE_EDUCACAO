@@ -327,4 +327,4 @@ def test_bronze_summary_does_not_report_metadata_as_s3_row_count():
         },
     )
 
-    assert "| `alunos` | 100 | N/A | `SUCCEEDED` |" in summary
+    assert "| `alunos` | `batch_bigquery` | 100 | N/A | `SUCCEEDED` |" in summary

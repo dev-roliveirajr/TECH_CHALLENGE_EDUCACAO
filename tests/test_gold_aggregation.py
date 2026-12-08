@@ -9,6 +9,7 @@ from common.gold_aggregation import (
     GOLD_TRANSFORM_VERSION,
     aggregate_indicators,
     aggregate_public_indicators,
+    attach_municipal_meta_indicators,
     attach_official_municipal_rates,
     build_feature_store,
     compare_to_official_target,
@@ -153,6 +154,7 @@ def test_indicators_are_weighted_at_each_geographic_level(spark, student_rows):
     municipal = indicators["municipio"].filter("id_municipio = '1' AND rede = '3'")
     assert municipal.select("taxa_alfabetizacao_recalculada").first()[0] == 25.0
     assert municipal.select("taxa_alfabetizacao_oficial_inep").first()[0] == 70.0
+    assert municipal.select("total_alunos_alfabetizados").first()[0] == 1
 
     uf = indicators["uf"].filter("rede = '3' AND sigla_uf = 'AA'")
     assert uf.select("taxa_alfabetizacao_recalculada").first()[0] == 40.0
@@ -190,6 +192,7 @@ def test_aggregation_combines_sources_for_the_same_business_group(spark):
     assert indicators.count() == 1
     row = indicators.first()
     assert row["total_alunos_avaliados"] == 2
+    assert row["total_alunos_alfabetizados"] == 1
     assert row["taxa_alfabetizacao_recalculada"] == 50.0
     assert "_source" not in indicators.columns
 
@@ -371,6 +374,69 @@ def test_comparisons_use_year_and_geography_specific_metas(spark, student_rows):
     assert uf.filter("sigla_uf = 'AA'").first()["meta_ano_vigente"] == 60.0
     assert brasil.first()["taxa_alfabetizacao_recalculada"] == 55.56
     assert brasil.first()["meta_ano_vigente"] == 55.0
+
+
+def test_municipal_indicators_include_annual_and_2030_meta_fields(spark):
+    indicators = spark.createDataFrame(
+        [
+            ("1", "AA", 2024, "3", "2", 2, 55.0),
+            ("1", "AA", 2024, "2", "2", 3, 60.0),
+            ("2", "AA", 2024, "3", "2", 1, 80.0),
+            ("3", "BB", 2024, "3", "2", 4, 85.0),
+            ("4", "BB", 2024, "2", "2", 0, None),
+        ],
+        [
+            "id_municipio",
+            "sigla_uf",
+            "ano",
+            "rede",
+            "serie",
+            "total_alunos_alfabetizados",
+            "taxa_alfabetizacao_recalculada",
+        ],
+    )
+    metas = spark.createDataFrame(
+        [
+            ("1", 2024, "Municipal", 60.0, 80.0),
+            ("3", 2024, "Municipal", 70.0, 80.0),
+        ],
+        [
+            "id_municipio",
+            "ano",
+            "rede",
+            "meta_alfabetizacao_2024",
+            "meta_alfabetizacao_2030",
+        ],
+    )
+
+    comparison = compare_to_official_target(indicators, "3", metas, "id_municipio")
+    enriched = attach_municipal_meta_indicators(indicators, comparison)
+    rows = {(row["id_municipio"], row["rede"]): row for row in enriched.collect()}
+
+    municipal = rows[("1", "3")]
+    assert municipal["total_alunos_alfabetizados"] == 2
+    assert municipal["meta_alfabetizacao_ano"] == 60.0
+    assert municipal["meta_alfabetizacao_2030"] == 80.0
+    assert municipal["gap_meta_ano_pp"] == -5.0
+    assert municipal["status_meta_ano"] == "Não Atingiu a Meta"
+    assert municipal["gap_meta_2030_pp"] == -25.0
+    assert municipal["status_meta_2030"] == "Não Atingiu a Meta"
+
+    non_municipal = rows[("1", "2")]
+    assert non_municipal["meta_alfabetizacao_ano"] is None
+    assert non_municipal["meta_alfabetizacao_2030"] is None
+    assert non_municipal["status_meta_ano"] == "Sem Meta Cadastrada"
+    assert non_municipal["status_meta_2030"] == "Sem Meta Cadastrada"
+
+    municipality_without_target = rows[("2", "3")]
+    assert municipality_without_target["status_meta_ano"] == "Sem Meta Cadastrada"
+    assert municipality_without_target["status_meta_2030"] == "Sem Meta Cadastrada"
+    municipality_above_target = rows[("3", "3")]
+    assert municipality_above_target["status_meta_ano"] == "Atingiu a Meta"
+    assert municipality_above_target["status_meta_2030"] == "Atingiu a Meta"
+    municipality_without_result = rows[("4", "2")]
+    assert municipality_without_result["status_meta_ano"] == "Sem Resultado Calculado"
+    assert municipality_without_result["status_meta_2030"] == "Sem Resultado Calculado"
 
 
 def test_each_year_uses_its_own_annual_meta_column(spark):

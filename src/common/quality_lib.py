@@ -142,7 +142,13 @@ def check_null_threshold(
             failed_cols.append((col, null_percent))
 
     if failed_cols and raise_on_failure:
-        msg = f"Colunas acima do limite de valores nulos ({max_null_percent}%): {failed_cols}."
+        failed_details = [
+            f"{column} ({null_percent:.2f}%)" for column, null_percent in failed_cols
+        ]
+        msg = (
+            "FALHA BLOQUEANTE: Colunas acima do limite de valores nulos "
+            f"({max_null_percent:.2f}%): {failed_details}."
+        )
         raise ValueError(msg)
 
     return null_metrics
