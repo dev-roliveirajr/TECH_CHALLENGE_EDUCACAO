@@ -636,8 +636,7 @@ def _persist_municipality_dimension(dataframe):
 
 def _persist_uf_dimension(dataframe):
     print(
-        f" Persistindo a dimensão de UF enriquecida em: "
-        f"{uf_dimension_output_path}"
+        f" Persistindo a dimensão de UF enriquecida em: " f"{uf_dimension_output_path}"
     )
     dataframe.write.format("delta").mode("overwrite").option(
         "overwriteSchema", "true"
