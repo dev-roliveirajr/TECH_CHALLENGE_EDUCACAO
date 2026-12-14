@@ -232,7 +232,7 @@ def standardize_dictionary_fields(
                 f"'{source_table}'."
             )
 
-        value_column = f"{column}_valor"
+        value_column = f"{column}_descricao"
         if value_column in dataframe.columns:
             raise ValueError(f"A coluna de valor nominal '{value_column}' já existe.")
 
@@ -430,19 +430,19 @@ def enrich_municipality_dimension(municipality, directory, attribute_columns):
 
 
 def add_source_update_date(dataframe):
-    """Adds the source update date derived from Bronze partition columns."""
+    """Adds the source update date (_source_date_ref) derived from Bronze partition columns."""
     required_columns = {"ref_ano", "ref_mes", "ref_dia"}
     missing_columns = required_columns - set(dataframe.columns)
     if missing_columns:
         raise ValueError(
-            "Colunas ausentes para derivar 'data_atualizacao_fonte': "
+            "Colunas ausentes para derivar '_source_date_ref': "
             f"{sorted(missing_columns)}."
         )
-    if "data_atualizacao_fonte" in dataframe.columns:
-        raise ValueError("A coluna 'data_atualizacao_fonte' já existe.")
+    if "_source_date_ref" in dataframe.columns:
+        raise ValueError("A coluna '_source_date_ref' já existe.")
 
     return dataframe.withColumn(
-        "data_atualizacao_fonte",
+        "_source_date_ref",
         F.expr(
             "try_cast(concat("
             "lpad(cast(ref_ano as string), 4, '0'), '-', "
@@ -498,11 +498,11 @@ def project_curated_students(dataframe):
         "peso_aluno",
         "sigla_uf",
         "nome_municipio",
-        "rede_valor",
-        "serie_valor",
-        "presenca_valor",
-        "preenchimento_caderno_valor",
-        "alfabetizado_valor",
+        "rede_descricao",
+        "serie_descricao",
+        "presenca_descricao",
+        "preenchimento_caderno_descricao",
+        "alfabetizado_descricao",
         "ref_ano",
         "ref_mes",
         "ref_dia",
@@ -535,7 +535,8 @@ def project_curated_students(dataframe):
         column: F.expr(f"try_cast(`{column}` AS {data_type})")
         for column, data_type in cast_types.items()
     }
-    data_atualizacao = F.col("data_atualizacao_fonte")
+    source_date_ref = F.col("_source_date_ref")
+
     cast_failures = dataframe.agg(
         *[
             F.sum(
@@ -551,16 +552,17 @@ def project_curated_students(dataframe):
                 F.col("ref_ano").isNotNull()
                 & F.col("ref_mes").isNotNull()
                 & F.col("ref_dia").isNotNull()
-                & data_atualizacao.isNull(),
+                & source_date_ref.isNull(),
                 F.lit(1),
             ).otherwise(F.lit(0))
-        ).alias("_invalid_data_atualizacao_fonte"),
+        ).alias("_invalid__source_date_ref"),
     ).first()
     invalid_columns = [
         column for column in cast_types if cast_failures[f"_invalid_{column}"]
     ]
-    if cast_failures["_invalid_data_atualizacao_fonte"]:
-        invalid_columns.append("data_atualizacao_fonte")
+    if cast_failures["_invalid__source_date_ref"]:
+        invalid_columns.append("_source_date_ref")
+
     if invalid_columns:
         raise ValueError(
             "Há valores incompatíveis com os tipos do contrato Silver nas "
@@ -573,23 +575,23 @@ def project_curated_students(dataframe):
         F.col("id_municipio").cast("string").alias("id_municipio"),
         F.col("id_escola").cast("string").alias("id_escola"),
         safe_casts["rede"].alias("rede"),
-        F.col("rede_valor").cast("string").alias("rede_descricao"),
+        F.col("rede_descricao").cast("string").alias("rede_descricao"),
         safe_casts["serie"].alias("serie"),
-        F.col("serie_valor").cast("string").alias("serie_descricao"),
+        F.col("serie_descricao").cast("string").alias("serie_descricao"),
         safe_casts["caderno"].alias("caderno"),
         safe_casts["presenca"].alias("presenca"),
-        F.col("presenca_valor").cast("string").alias("presenca_descricao"),
+        F.col("presenca_descricao").cast("string").alias("presenca_descricao"),
         safe_casts["preenchimento_caderno"].alias("preenchimento_caderno"),
-        F.col("preenchimento_caderno_valor")
+        F.col("preenchimento_caderno_descricao")
         .cast("string")
         .alias("preenchimento_caderno_descricao"),
         safe_casts["alfabetizado"].alias("alfabetizado"),
-        F.col("alfabetizado_valor").cast("string").alias("alfabetizado_descricao"),
+        F.col("alfabetizado_descricao").cast("string").alias("alfabetizado_descricao"),
         safe_casts["proficiencia"].alias("proficiencia"),
         safe_casts["peso_aluno"].alias("peso_aluno"),
         F.col("sigla_uf").cast("string").alias("sigla_uf"),
         F.col("nome_municipio").cast("string").alias("nome_municipio"),
-        data_atualizacao.alias("data_atualizacao_fonte"),
+        source_date_ref.alias("_source_date_ref"),
         F.col("_source").cast("string").alias("_source"),
         safe_casts["_ingested_at"].alias("_ingested_at"),
         safe_casts["_processed_silver_at"].alias("_processed_silver_at"),

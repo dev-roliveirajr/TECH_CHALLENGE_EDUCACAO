@@ -25,6 +25,8 @@ from delta.tables import DeltaTable
 from quality_lib import (
     add_source_update_date,
     check_join_ratio,
+    check_null_threshold,
+    check_uniqueness,
     deduplicate_by_window,
     build_municipality_geography_lookup,
     enrich_municipality_dimension,
@@ -78,7 +80,8 @@ if not S3_BUCKET:
 
 JOIN_THRESHOLD = float(os.getenv("JOIN_MATCH_THRESHOLD", "95.0"))
 BLOCK_ON_FAILURE = os.getenv("BLOCK_ON_QUALITY_FAILURE", "true").lower() == "true"
-SILVER_TRANSFORM_VERSION = "2026-12-dimensional-student-contract-v4"
+SILVER_TRANSFORM_VERSION = "2026-12-dimensional-student-contract-v5"
+
 try:
     silver_options = getResolvedOptions(
         sys.argv,
@@ -103,6 +106,7 @@ BRONZE_PATH = f"s3://{S3_BUCKET}/bronze/"
 SILVER_PATH = f"s3://{S3_BUCKET}/silver/"
 output_path = f"{SILVER_PATH}alunos_curado/"
 municipality_dimension_output_path = f"{SILVER_PATH}dim_municipio/"
+uf_dimension_output_path = f"{SILVER_PATH}dim_uf/"
 target_output_paths = {
     "municipio": f"{SILVER_PATH}metas_municipio/",
     "uf": f"{SILVER_PATH}metas_uf/",
@@ -386,6 +390,13 @@ def _rename_existing_columns(dataframe, rename_map):
 def _prepare_dimensions(tables):
     municipio = add_source_update_date(tables["municipio"])
     municipio = _drop_partition_columns(municipio)
+    dictionary = _drop_bronze_metadata(tables["dicionario"])
+    municipio = standardize_dictionary_fields(
+        municipio,
+        dictionary,
+        source_table="municipio",
+        columns=["rede", "serie"],
+    )
     directory = _drop_bronze_metadata(tables["diretorios_brasil_municipio"])
 
     municipio = enrich_municipality_dimension(
@@ -402,7 +413,19 @@ def _prepare_dimensions(tables):
             "centroide": "centroide",
         },
     )
-
+    if "amazonia_legal" in municipio.columns:
+        municipio = municipio.withColumn(
+            "amazonia_legal",
+            F.when(
+                F.col("amazonia_legal").cast("string").isin("1", "true", "True"),
+                F.lit(True),
+            )
+            .when(
+                F.col("amazonia_legal").cast("string").isin("0", "false", "False"),
+                F.lit(False),
+            )
+            .otherwise(F.lit(None).cast("boolean")),
+        )
     municipio_rename = {
         "taxa_alfabetizacao": "taxa_alfabetizacao_municipio",
         "media_portugues": "media_portugues_municipio",
@@ -412,6 +435,61 @@ def _prepare_dimensions(tables):
             f"proporcao_aluno_nivel_{index}_municipio"
         )
     return _rename_existing_columns(municipio, municipio_rename)
+
+
+def _prepare_uf_dimension(tables):
+    uf = add_source_update_date(tables["uf"])
+    uf = _drop_partition_columns(uf)
+    dictionary = _drop_bronze_metadata(tables["dicionario"])
+    uf = standardize_dictionary_fields(
+        uf,
+        dictionary,
+        source_table="uf",
+        columns=["rede"],
+        input_aliases={"Pública": "5"},
+    )
+    uf = standardize_dictionary_fields(
+        uf,
+        dictionary,
+        source_table="uf",
+        columns=["serie"],
+    )
+    directory_uf = (
+        _drop_bronze_metadata(tables["diretorios_brasil_municipio"])
+        .select("sigla_uf", "nome_uf", "nome_regiao")
+        .filter(F.col("sigla_uf").isNotNull())
+        .dropDuplicates(["sigla_uf"])
+    )
+    uf = uf.join(directory_uf, on="sigla_uf", how="left")
+    uf_rename = {
+        "taxa_alfabetizacao": "taxa_alfabetizacao_uf",
+        "media_portugues": "media_portugues_uf",
+    }
+    for index in range(9):
+        uf_rename[f"proporcao_aluno_nivel_{index}"] = (
+            f"proporcao_aluno_nivel_{index}_uf"
+        )
+    uf = _rename_existing_columns(uf, uf_rename)
+    uf = uf.withColumn(
+        "_ingested_at", F.col("_ingested_at").cast("timestamp")
+    ).withColumn("_processed_silver_at", F.current_timestamp())
+    expected_columns = [
+        "sigla_uf",
+        "nome_uf",
+        "nome_regiao",
+        "ano",
+        "serie",
+        "serie_descricao",
+        "rede_descricao",
+        "taxa_alfabetizacao_uf",
+        "media_portugues_uf",
+        *[f"proporcao_aluno_nivel_{index}_uf" for index in range(9)],
+        "_ingested_at",
+        "_source",
+        "_source_date_ref",
+        "_processed_silver_at",
+    ]
+    return uf.select(*[F.col(column) for column in expected_columns])
 
 
 def _join_and_check_quality(tables):
@@ -556,6 +634,27 @@ def _persist_municipality_dimension(dataframe):
         ) from catalog_error
 
 
+def _persist_uf_dimension(dataframe):
+    print(
+        f" Persistindo a dimensão de UF enriquecida em: "
+        f"{uf_dimension_output_path}"
+    )
+    dataframe.write.format("delta").mode("overwrite").option(
+        "overwriteSchema", "true"
+    ).save(uf_dimension_output_path)
+    try:
+        spark.sql(
+            f"CREATE TABLE IF NOT EXISTS `{GLUE_DATABASE_NAME}`."
+            f"silver_dim_uf "
+            f"USING DELTA LOCATION '{uf_dimension_output_path}'"
+        )
+    except Exception as catalog_error:
+        raise RuntimeError(
+            "Não foi possível registrar a dimensão de UF no Glue Data Catalog "
+            f"('{GLUE_DATABASE_NAME}.silver_dim_uf')."
+        ) from catalog_error
+
+
 def _persist_official_targets(targets):
     table_names_by_level = {
         "municipio": "silver_metas_municipio",
@@ -585,8 +684,10 @@ def _save_silver_manifest(
     match_ratio,
     output_rows,
     municipality_dimension_rows,
+    uf_dimension_rows,
     target_counts,
     quality_report_uri,
+    quality_gate_passed,
 ):
     try:
         manifest_data = {
@@ -598,8 +699,8 @@ def _save_silver_manifest(
             "output_rows": output_rows,
             "matched_municipality_rows": int(metrics.get("total_matched", 0)),
             "match_ratio": float(metrics.get("match_ratio", 0.0)),
-            "gate_status": "APPROVED" if match_ratio >= JOIN_THRESHOLD else "FAILED",
-            "quality_gate_passed": match_ratio >= JOIN_THRESHOLD,
+            "gate_status": "APPROVED" if quality_gate_passed else "FAILED",
+            "quality_gate_passed": quality_gate_passed,
             "join_match_ratio_percent": float(match_ratio),
             "s3_path": output_path,
             "silver_s3_prefix": output_path,
@@ -607,6 +708,8 @@ def _save_silver_manifest(
             "official_student_s3_prefix": output_path,
             "silver_dim_municipio_s3_prefix": municipality_dimension_output_path,
             "silver_dim_municipio_rows": municipality_dimension_rows,
+            "silver_dim_uf_s3_prefix": uf_dimension_output_path,
+            "silver_dim_uf_rows": uf_dimension_rows,
             "official_target_s3_prefixes": target_output_paths,
             "official_target_rows_by_level": target_counts,
             "source_manifest": bronze_manifest.get("manifest_s3_uri"),
@@ -663,6 +766,10 @@ if (
         "silver_dim_municipio_rows": latest_approved_silver.get(
             "silver_dim_municipio_rows"
         ),
+        "silver_dim_uf_s3_prefix": latest_approved_silver.get(
+            "silver_dim_uf_s3_prefix", uf_dimension_output_path
+        ),
+        "silver_dim_uf_rows": latest_approved_silver.get("silver_dim_uf_rows"),
         "silver_transform_version": SILVER_TRANSFORM_VERSION,
         "official_target_rows_by_level": latest_approved_silver.get(
             "official_target_rows_by_level"
@@ -723,6 +830,7 @@ else:
     df_joined, df_municipality_dimension, match_ratio, metrics = (
         _join_and_check_quality(tables)
     )
+    df_uf_dimension = _prepare_uf_dimension(tables)
 
     # Timestamp de processamento da camada Silver
     df_joined = df_joined.withColumn("_processed_silver_at", F.current_timestamp())
@@ -732,6 +840,7 @@ else:
     ).withColumn("_processed_silver_at", F.current_timestamp())
     output_rows = df_joined.count()
     municipality_dimension_rows = df_municipality_dimension.count()
+    uf_dimension_rows = df_uf_dimension.count()
 
     target_sources = {
         "municipio": "meta_alfabetizacao_municipio",
@@ -815,6 +924,34 @@ else:
     match_passed = match_ratio >= JOIN_THRESHOLD
     match_status = "PASS" if match_passed else ("FAIL" if BLOCK_ON_FAILURE else "WARN")
     cardinality_passed = output_rows == int(metrics.get("total_left", 0))
+
+    dup_rows, dup_pct = check_uniqueness(
+        df_joined, ["id_aluno", "ano"], raise_on_failure=False
+    )
+    uniqueness_status = (
+        "PASS" if dup_rows == 0 else ("FAIL" if BLOCK_ON_FAILURE else "WARN")
+    )
+
+    critical_student_columns = [
+        "id_aluno",
+        "id_municipio",
+        "ano",
+        "rede",
+        "serie",
+        "alfabetizado",
+        "peso_aluno",
+    ]
+    null_metrics = check_null_threshold(
+        df_joined,
+        critical_student_columns,
+        max_null_percent=0.0,
+        raise_on_failure=False,
+    )
+    failed_null_cols = {col: pct for col, pct in null_metrics.items() if pct > 0.0}
+    null_status = (
+        "PASS" if not failed_null_cols else ("FAIL" if BLOCK_ON_FAILURE else "WARN")
+    )
+
     quality_checks = [
         quality_check_result(
             rule_id="SILVER-MUNICIPALITY-MATCH-RATIO",
@@ -836,7 +973,36 @@ else:
             source="students_to_dimensions_left_joins",
             detail="Os joins dimensionais não podem multiplicar linhas de alunos.",
         ),
+        quality_check_result(
+            rule_id="SILVER-STUDENTS-UNIQUENESS",
+            scope="students",
+            status=uniqueness_status,
+            blocking=BLOCK_ON_FAILURE,
+            threshold=0,
+            observed=dup_rows,
+            denominator=output_rows,
+            source="silver_alunos_curado",
+            detail=f"Duplicidade na chave (id_aluno, ano): {dup_rows:,} linhas ({dup_pct:.2f}%).",
+        ),
+        quality_check_result(
+            rule_id="SILVER-STUDENTS-NULL-THRESHOLD",
+            scope="students",
+            status=null_status,
+            blocking=BLOCK_ON_FAILURE,
+            threshold=0.0,
+            observed=max(null_metrics.values(), default=0.0),
+            denominator=output_rows,
+            source="silver_alunos_curado",
+            detail=(
+                "Colunas críticas sem nulos."
+                if not failed_null_cols
+                else f"Colunas críticas acima do limite (0.0%): {failed_null_cols}"
+            ),
+        ),
     ]
+    has_blocking_failure = any(
+        check["status"] == "FAIL" and check["blocking"] for check in quality_checks
+    )
     quality_report_key = (
         f"auditoria/silver/ingestion_date={ingestion_date}/run_id={run_id}/"
         "quality_report.json"
@@ -844,9 +1010,7 @@ else:
     quality_report = {
         "run_id": run_id,
         "layer": "silver",
-        "status": (
-            "APPROVED" if match_status != "FAIL" and cardinality_passed else "FAILED"
-        ),
+        "status": "FAILED" if has_blocking_failure else "APPROVED",
         "checks": quality_checks,
     }
     persist_quality_report(s3_client, S3_BUCKET, quality_report_key, quality_report)
@@ -857,6 +1021,7 @@ else:
     quality_report_uri = f"s3://{S3_BUCKET}/{quality_report_key}"
 
     _persist_municipality_dimension(df_municipality_dimension)
+    _persist_uf_dimension(df_uf_dimension)
     _persist_curated_dataset(df_joined)
     _persist_official_targets(targets_cleaned)
     _save_silver_manifest(
@@ -864,8 +1029,10 @@ else:
         match_ratio,
         output_rows,
         municipality_dimension_rows,
+        uf_dimension_rows,
         target_counts,
         quality_report_uri,
+        not has_blocking_failure,
     )
 
 print("\n" + "=" * 75)

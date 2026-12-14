@@ -353,15 +353,12 @@ def sync_gold_features_locally():
     os.makedirs(local_output_dir, exist_ok=True)
 
     gold_datasets = {
-        "gold_features_alfabetizacao": "gold/gold_features_alfabetizacao/",
-        "gold_features_alfabetizacao_uf": "gold/gold_features_alfabetizacao_uf/",
-        "gold_features_alfabetizacao_brasil": "gold/gold_features_alfabetizacao_brasil/",
-        "gold_indicadores_municipais": "gold/gold_indicadores_municipais/",
+        "gold_desempenho_municipios": "gold/gold_desempenho_municipios/",
+        "gold_desempenho_ufs": "gold/gold_desempenho_ufs/",
+        "gold_desempenho_brasil": "gold/gold_desempenho_brasil/",
+        "gold_alunos_features": "gold/gold_alunos_features/",
         "gold_indicadores_uf": "gold/gold_indicadores_uf/",
         "gold_indicadores_brasil": "gold/gold_indicadores_brasil/",
-        "gold_desempenho_vs_metas": "gold/gold_desempenho_vs_metas/",
-        "gold_desempenho_vs_metas_uf": "gold/gold_desempenho_vs_metas_uf/",
-        "gold_desempenho_vs_metas_brasil": "gold/gold_desempenho_vs_metas_brasil/",
     }
 
     try:

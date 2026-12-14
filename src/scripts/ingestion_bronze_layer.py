@@ -558,7 +558,7 @@ def main():
             if status == "SUCCEEDED"
             else "(sem gravação nesta execução)"
         )
-        print(f" - {ent.ljust(30)}: Status={status.ljust(25)} | _source='{SOURCE_DATA}' | Custo Est.=US$ {cost:.6f}")
+        print(f" - {ent.ljust(30)}: Status={status.ljust(25)} | _source='{SOURCE_DATA}' | {rows_str} | Custo Est.=US$ {cost:.6f}")
     print("-" * 75)
     print(f" CUSTO TOTAL FINOPS BRONZE : US$ {total_finops_cost_usd:.6f}")
     print(" STATUS GERAL DA PIPELINE  : SUCCEEDED")

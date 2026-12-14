@@ -274,13 +274,13 @@ def test_standardize_dictionary_fields_keeps_key_and_adds_nominal_value(
 
     rows = standardized.orderBy("presenca").collect()
     assert rows[0]["rede"] == "3"
-    assert rows[0]["rede_valor"] == "Municipal"
+    assert rows[0]["rede_descricao"] == "Municipal"
     assert rows[0]["serie"] == "2"
-    assert rows[0]["serie_valor"] == "2° ano do Ensino Fundamental"
-    assert rows[0]["presenca_valor"] == "Ausente"
+    assert rows[0]["serie_descricao"] == "2° ano do Ensino Fundamental"
+    assert rows[0]["presenca_descricao"] == "Ausente"
     assert rows[1]["rede"] == "3"
-    assert rows[1]["rede_valor"] == "Municipal"
-    assert rows[1]["presenca_valor"] == "Presente"
+    assert rows[1]["rede_descricao"] == "Municipal"
+    assert rows[1]["presenca_descricao"] == "Presente"
 
 
 def test_standardize_dictionary_fields_rejects_unmapped_non_null_values(
@@ -346,7 +346,7 @@ def test_standardize_dictionary_fields_uses_dictionary_label_for_input_alias(
     ).first()
 
     assert standardized["rede"] == "5"
-    assert standardized["rede_valor"] == "Pública (Estadual e Municipal)"
+    assert standardized["rede_descricao"] == "Pública (Estadual e Municipal)"
 
 
 def test_enrich_municipality_dimension_preserves_rows_and_adds_attributes(
@@ -389,8 +389,8 @@ def test_add_source_update_date_derives_date_from_bronze_partition_columns(
     enriched = add_source_update_date(municipality)
     row = enriched.first()
 
-    assert enriched.schema["data_atualizacao_fonte"].dataType.simpleString() == "date"
-    assert str(row["data_atualizacao_fonte"]) == "2024-11-30"
+    assert enriched.schema["_source_date_ref"].dataType.simpleString() == "date"
+    assert str(row["_source_date_ref"]) == "2024-11-30"
 
 
 def test_enrich_municipality_dimension_rejects_duplicate_directory_keys(
@@ -493,11 +493,11 @@ def test_project_curated_students_enforces_exact_schema_and_types(spark_session)
             "peso_aluno",
             "sigla_uf",
             "nome_municipio",
-            "rede_valor",
-            "serie_valor",
-            "presenca_valor",
-            "preenchimento_caderno_valor",
-            "alfabetizado_valor",
+            "rede_descricao",
+            "serie_descricao",
+            "presenca_descricao",
+            "preenchimento_caderno_descricao",
+            "alfabetizado_descricao",
             "ref_ano",
             "ref_mes",
             "ref_dia",
@@ -530,7 +530,7 @@ def test_project_curated_students_enforces_exact_schema_and_types(spark_session)
         "peso_aluno",
         "sigla_uf",
         "nome_municipio",
-        "data_atualizacao_fonte",
+        "_source_date_ref",
         "_source",
         "_ingested_at",
         "_processed_silver_at",
@@ -538,7 +538,7 @@ def test_project_curated_students_enforces_exact_schema_and_types(spark_session)
     assert projected.schema["ano"].dataType.simpleString() == "int"
     assert projected.schema["proficiencia"].dataType.simpleString() == "decimal(10,2)"
     assert projected.schema["peso_aluno"].dataType.simpleString() == "decimal(12,6)"
-    assert projected.schema["data_atualizacao_fonte"].dataType.simpleString() == "date"
+    assert projected.schema["_source_date_ref"].dataType.simpleString() == "date"
     assert projected.schema["_ingested_at"].dataType.simpleString() == "timestamp"
     assert row["rede"] == 3
     assert row["rede_descricao"] == "Municipal"
@@ -546,7 +546,7 @@ def test_project_curated_students_enforces_exact_schema_and_types(spark_session)
     assert row["presenca_descricao"] == "Presente"
     assert str(row["proficiencia"]) == "750.55"
     assert str(row["peso_aluno"]) == "0.123456"
-    assert str(row["data_atualizacao_fonte"]) == "2024-11-30"
+    assert str(row["_source_date_ref"]) == "2024-11-30"
 
 
 def test_project_curated_students_rejects_unrepresentable_integer_values(
@@ -599,11 +599,11 @@ def test_project_curated_students_rejects_unrepresentable_integer_values(
             "peso_aluno",
             "sigla_uf",
             "nome_municipio",
-            "rede_valor",
-            "serie_valor",
-            "presenca_valor",
-            "preenchimento_caderno_valor",
-            "alfabetizado_valor",
+            "rede_descricao",
+            "serie_descricao",
+            "presenca_descricao",
+            "preenchimento_caderno_descricao",
+            "alfabetizado_descricao",
             "ref_ano",
             "ref_mes",
             "ref_dia",

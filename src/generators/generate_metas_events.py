@@ -108,9 +108,9 @@ def generate_single_meta_event(domain="municipio", custom_id=None):
         raise ValueError(f"Domínio de meta inválido: {domain}")
 
     rede_por_dominio = {
-        "municipio": "Municipal",
-        "uf": "Pública",
-        "brasil": "Pública",
+        "municipio": random.choice(["Municipal", "Privada"]),
+        "uf": random.choice(["Pública", "Privada"]),
+        "brasil": random.choice(["Pública", "Privada"]),
     }
 
     payload = {

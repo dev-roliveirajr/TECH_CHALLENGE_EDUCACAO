@@ -3,17 +3,25 @@
 from pyspark.sql import functions as F
 
 FEATURE_COLUMNS = [
-    "id_municipio",
-    "sigla_uf",
     "ano",
+    "id_aluno",
+    "id_municipio",
+    "id_escola",
     "rede",
     "serie",
-    "total_alunos_avaliados",
-    "soma_peso_amostral",
-    "media_proficiencia_simples",
+    "caderno",
+    "presenca",
+    "preenchimento_caderno",
+    "proficiencia",
+    "peso_aluno",
+    "taxa_alfabetizacao_municipio",
+    "media_portugues_municipio",
+    "taxa_alfabetizacao_uf",
+    "media_portugues_uf",
+    "alfabetizado",
 ]
 
-GOLD_TRANSFORM_VERSION = "2026-12-municipal-indicator-status-fallback-v7"
+GOLD_TRANSFORM_VERSION = "2026-12-gold-desempenho-alunos-features-v8"
 
 
 def aggregate_indicators(
@@ -39,6 +47,7 @@ def aggregate_indicators(
         ).alias("total_alunos_alfabetizados"),
         F.avg("proficiencia").alias("media_proficiencia_simples"),
     ]
+
     if official_rate_column and official_rate_column in students.columns:
         aggregations.append(
             F.first(
@@ -64,6 +73,7 @@ def aggregate_indicators(
             ),
         ),
     )
+
     for column in ("id_municipio", "sigla_uf"):
         if column not in indicators.columns:
             indicators = indicators.withColumn(column, F.lit(None).cast("string"))
@@ -79,6 +89,7 @@ def attach_official_municipal_rates(students, municipality_dimension):
         *join_keys,
         "taxa_alfabetizacao_municipio",
     }
+
     missing_student_columns = required_student_columns - set(students.columns)
     missing_dimension_columns = required_dimension_columns - set(
         municipality_dimension.columns
@@ -126,14 +137,77 @@ def attach_official_municipal_rates(students, municipality_dimension):
     return normalized_students.join(official_rates, on=join_keys, how="left")
 
 
-def aggregate_public_indicators(students, group_columns):
+def attach_official_uf_rates(students, uf_dimension):
+    """Adds published UF rates from the Silver UF dimension."""
+    join_keys = ["sigla_uf", "ano", "rede_descricao", "serie"]
+    required_student_columns = set(join_keys)
+    required_dimension_columns = {
+        *join_keys,
+        "taxa_alfabetizacao_uf",
+    }
+
+    missing_student_columns = required_student_columns - set(students.columns)
+    missing_dimension_columns = required_dimension_columns - set(uf_dimension.columns)
+    if missing_student_columns or missing_dimension_columns:
+        raise ValueError(
+            "Colunas ausentes para associar taxas estaduais oficiais: "
+            f"alunos={sorted(missing_student_columns)}, "
+            f"dimensão={sorted(missing_dimension_columns)}."
+        )
+    if "taxa_alfabetizacao_uf" in students.columns:
+        raise ValueError(
+            "Os alunos já contêm 'taxa_alfabetizacao_uf'; "
+            "a taxa oficial deve vir somente da dimensão Silver."
+        )
+
+    normalized_students = (
+        students.withColumn("sigla_uf", F.col("sigla_uf").cast("string"))
+        .withColumn("ano", F.col("ano").cast("int"))
+        .withColumn("rede_descricao", F.col("rede_descricao").cast("string"))
+        .withColumn("serie", F.col("serie").cast("int"))
+    )
+    official_rates = uf_dimension.select(
+        F.col("sigla_uf").cast("string").alias("sigla_uf"),
+        F.col("ano").cast("int").alias("ano"),
+        F.col("rede_descricao").cast("string").alias("rede_descricao"),
+        F.col("serie").cast("int").alias("serie"),
+        F.col("taxa_alfabetizacao_uf")
+        .cast("double")
+        .alias("taxa_alfabetizacao_uf"),
+    )
+    duplicate_key = (
+        official_rates.groupBy(*join_keys)
+        .count()
+        .filter(F.col("count") > 1)
+        .limit(1)
+        .first()
+    )
+    if duplicate_key:
+        raise ValueError(
+            "A dimensão de UF possui mais de uma taxa oficial para a chave "
+            f"{join_keys}: {duplicate_key.asDict()}."
+        )
+
+    return normalized_students.join(official_rates, on=join_keys, how="left")
+
+
+def aggregate_public_indicators(students, group_columns, uf_dimension=None):
     """Agrega as redes Estadual e Municipal como a rede pública oficial (código '5')."""
     public_students = students.filter(F.col("rede").isin("2", "3")).withColumn(
         "rede", F.lit("5")
     )
+    if "rede_descricao" in public_students.columns:
+        public_students = public_students.withColumn(
+            "rede_descricao", F.lit("Pública")
+        )
+    official_rate_column = None
+    if uf_dimension is not None and "sigla_uf" in group_columns:
+        public_students = attach_official_uf_rates(public_students, uf_dimension)
+        official_rate_column = "taxa_alfabetizacao_uf"
     return aggregate_indicators(
         public_students,
         [*group_columns, "rede"],
+        official_rate_column=official_rate_column,
     )
 
 
@@ -168,13 +242,14 @@ def _prepare_meta_join(indicators, df_metas, target_network, geographic_key):
     df_filtered = indicators.filter(F.col("rede").cast("string") == target_network)
     if "_source" in df_filtered.columns:
         df_filtered = df_filtered.drop("_source")
+
     meta_frame = _normalize_meta_network(df_metas, target_network)
     df_filtered = df_filtered.withColumn("ano", F.col("ano").cast("int")).withColumn(
         "rede", F.col("rede").cast("string")
     )
     meta_frame = meta_frame.withColumn("ano", F.col("ano").cast("int"))
-
     join_keys = ["ano", "rede"]
+
     if geographic_key:
         if (
             geographic_key not in df_filtered.columns
@@ -236,7 +311,6 @@ def _target_status_expression(rate_column, target_column):
 def compare_to_official_target(indicators, target_network, df_metas, geographic_key):
     """
     Compara o desempenho com a meta pactuada do mesmo ano, rede e geografia.
-
     A tabela de metas deve conter as colunas anuais e as chaves do nível
     geográfico. Ausência de meta resulta em meta nula, nunca em fallback.
     """
@@ -247,7 +321,6 @@ def compare_to_official_target(indicators, target_network, df_metas, geographic_
     df_filtered, meta_frame, join_keys = _prepare_meta_join(
         indicators, df_metas, target_network, geographic_key
     )
-
     annual_meta_columns = sorted(
         column
         for column in meta_frame.columns
@@ -259,7 +332,6 @@ def compare_to_official_target(indicators, target_network, df_metas, geographic_
             "A tabela Silver de metas não contém colunas anuais "
             "'meta_alfabetizacao_YYYY'."
         )
-
     meta_columns = list(dict.fromkeys([*join_keys, *annual_meta_columns]))
     meta_frame = meta_frame.select(*meta_columns)
     _validate_unique_meta_keys(meta_frame, join_keys)
@@ -305,9 +377,8 @@ def compare_to_official_target(indicators, target_network, df_metas, geographic_
     )
 
 
-def attach_municipal_meta_indicators(indicators, municipal_comparison):
-    """Adds municipal targets and target statuses to all municipal indicator rows."""
-    join_keys = ["id_municipio", "sigla_uf", "ano", "rede", "serie"]
+def attach_meta_indicators(indicators, target_comparison, join_keys):
+    """Adds targets and target statuses to indicator rows for any geographic level."""
     required_comparison_columns = {
         *join_keys,
         "taxa_alfabetizacao_recalculada",
@@ -320,13 +391,14 @@ def attach_municipal_meta_indicators(indicators, municipal_comparison):
         "taxa_alfabetizacao_recalculada",
         "total_alunos_alfabetizados",
     }
+
     missing_indicator_columns = required_indicator_columns - set(indicators.columns)
     missing_comparison_columns = required_comparison_columns - set(
-        municipal_comparison.columns
+        target_comparison.columns
     )
     if missing_indicator_columns or missing_comparison_columns:
         raise ValueError(
-            "Colunas ausentes para adicionar metas aos indicadores municipais: "
+            "Colunas ausentes para adicionar metas aos indicadores: "
             f"indicadores={sorted(missing_indicator_columns)}, "
             f"comparação={sorted(missing_comparison_columns)}."
         )
@@ -342,11 +414,11 @@ def attach_municipal_meta_indicators(indicators, municipal_comparison):
     overlapping_columns = output_columns & set(indicators.columns)
     if overlapping_columns:
         raise ValueError(
-            "Os indicadores já contêm colunas reservadas às metas municipais: "
+            "Os indicadores já contêm colunas reservadas às metas: "
             f"{sorted(overlapping_columns)}."
         )
 
-    comparison = municipal_comparison.withColumn(
+    comparison = target_comparison.withColumn(
         "gap_meta_2030_pp",
         F.when(
             F.col("taxa_alfabetizacao_recalculada").isNotNull()
@@ -357,15 +429,15 @@ def attach_municipal_meta_indicators(indicators, municipal_comparison):
             ),
         ).otherwise(F.lit(None).cast("double")),
     )
-
-    municipal_targets = comparison.select(
+    targets = comparison.select(
         *join_keys,
         F.col("meta_ano_vigente").alias("meta_alfabetizacao_ano"),
         F.col("meta_pactuada_2030").alias("meta_alfabetizacao_2030"),
         F.col("gap_para_meta").alias("gap_meta_ano_pp"),
         "gap_meta_2030_pp",
     )
-    enriched = indicators.join(municipal_targets, on=join_keys, how="left")
+
+    enriched = indicators.join(targets, on=join_keys, how="left")
     return enriched.withColumn(
         "status_meta_ano",
         _target_status_expression(
@@ -379,6 +451,62 @@ def attach_municipal_meta_indicators(indicators, municipal_comparison):
             "meta_alfabetizacao_2030",
         ),
     )
+
+
+def attach_municipal_meta_indicators(indicators, municipal_comparison):
+    """Adds municipal targets and target statuses to all municipal indicator rows."""
+    return attach_meta_indicators(
+        indicators,
+        municipal_comparison,
+        ["id_municipio", "sigla_uf", "ano", "rede", "serie"],
+    )
+
+
+def build_alunos_features(students, municipality_dimension, uf_dimension):
+    """Constrói a tabela gold_alunos_features enriquecida com indicadores municipais e estaduais."""
+    mun_features = municipality_dimension.select(
+        F.col("id_municipio").cast("string").alias("id_municipio"),
+        F.col("ano").cast("int").alias("ano"),
+        F.col("rede").cast("string").alias("rede"),
+        F.col("serie").cast("int").alias("serie"),
+        F.col("taxa_alfabetizacao_municipio")
+        .cast("double")
+        .alias("taxa_alfabetizacao_municipio"),
+        F.col("media_portugues_municipio")
+        .cast("double")
+        .alias("media_portugues_municipio"),
+    ).dropDuplicates(["id_municipio", "ano", "rede", "serie"])
+
+    uf_features = uf_dimension.select(
+        F.col("sigla_uf").cast("string").alias("sigla_uf"),
+        F.col("ano").cast("int").alias("ano"),
+        F.col("rede_descricao").cast("string").alias("rede_descricao"),
+        F.col("serie").cast("int").alias("serie"),
+        F.col("taxa_alfabetizacao_uf").cast("double").alias("taxa_alfabetizacao_uf"),
+        F.col("media_portugues_uf").cast("double").alias("media_portugues_uf"),
+    ).dropDuplicates(["sigla_uf", "ano", "rede_descricao", "serie"])
+
+    normalized_students = (
+        students.withColumn("id_municipio", F.col("id_municipio").cast("string"))
+        .withColumn("sigla_uf", F.col("sigla_uf").cast("string"))
+        .withColumn("ano", F.col("ano").cast("int"))
+        .withColumn("rede", F.col("rede").cast("string"))
+        .withColumn("rede_descricao", F.col("rede_descricao").cast("string"))
+        .withColumn("serie", F.col("serie").cast("int"))
+    )
+
+    enriched = normalized_students.join(
+        mun_features,
+        on=["id_municipio", "ano", "rede", "serie"],
+        how="left",
+    ).join(
+        uf_features,
+        on=["sigla_uf", "ano", "rede_descricao", "serie"],
+        how="left",
+    )
+
+    valid_cols = [c for c in FEATURE_COLUMNS if c in enriched.columns]
+    return enriched.select(*[F.col(column) for column in valid_cols])
 
 
 def should_skip_gold_processing(

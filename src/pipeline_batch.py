@@ -155,15 +155,12 @@ def sync_gold_features_locally():
     """
     Sincroniza e consolida os datasets Parquet da Camada Gold do S3 para a pasta local
     'data/features/', unificando as partições dispersas em arquivos .parquet únicos:
-      - data/features/gold_features_alfabetizacao.parquet
-      - data/features/gold_features_alfabetizacao_uf.parquet
-      - data/features/gold_features_alfabetizacao_brasil.parquet
-      - data/features/gold_indicadores_municipais.parquet
-      - data/features/gold_indicadores_uf.parquet
-      - data/features/gold_indicadores_brasil.parquet
-      - data/features/gold_desempenho_vs_metas.parquet
-      - data/features/gold_desempenho_vs_metas_uf.parquet
-      - data/features/gold_desempenho_vs_metas_brasil.parquet
+    - data/features/gold_desempenho_municipios.parquet
+    - data/features/gold_desempenho_ufs.parquet
+    - data/features/gold_desempenho_brasil.parquet
+    - data/features/gold_alunos_features.parquet
+    - data/features/gold_indicadores_uf.parquet
+    - data/features/gold_indicadores_brasil.parquet
     """
     print("\n--------------------------------------------------")
     print(
@@ -176,15 +173,12 @@ def sync_gold_features_locally():
     os.makedirs(local_output_dir, exist_ok=True)
 
     gold_datasets = {
-        "gold_features_alfabetizacao": "gold/gold_features_alfabetizacao/",
-        "gold_features_alfabetizacao_uf": "gold/gold_features_alfabetizacao_uf/",
-        "gold_features_alfabetizacao_brasil": "gold/gold_features_alfabetizacao_brasil/",
-        "gold_indicadores_municipais": "gold/gold_indicadores_municipais/",
+        "gold_desempenho_municipios": "gold/gold_desempenho_municipios/",
+        "gold_desempenho_ufs": "gold/gold_desempenho_ufs/",
+        "gold_desempenho_brasil": "gold/gold_desempenho_brasil/",
+        "gold_alunos_features": "gold/gold_alunos_features/",
         "gold_indicadores_uf": "gold/gold_indicadores_uf/",
         "gold_indicadores_brasil": "gold/gold_indicadores_brasil/",
-        "gold_desempenho_vs_metas": "gold/gold_desempenho_vs_metas/",
-        "gold_desempenho_vs_metas_uf": "gold/gold_desempenho_vs_metas_uf/",
-        "gold_desempenho_vs_metas_brasil": "gold/gold_desempenho_vs_metas_brasil/",
     }
 
     for dataset_name, s3_prefix in gold_datasets.items():
@@ -283,7 +277,7 @@ def run_glue_job(job_name: str) -> str:
     Dispara a execução de um AWS Glue Job e aguarda até a finalização.
 
     Retorna:
-        status (str): 'SUCCEEDED', 'FAILED', 'STOPPED' ou 'TIMEOUT'
+    status (str): 'SUCCEEDED', 'FAILED', 'STOPPED' ou 'TIMEOUT'
     """
     glue_client = get_glue_client()
     logs_client = get_logs_client()
