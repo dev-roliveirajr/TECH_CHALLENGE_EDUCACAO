@@ -3,9 +3,9 @@
 GERADOR DE RELATÓRIOS DE EXECUÇÃO (src/monitor/report_generator.py)
 ===============================================================================
 Descrição: Módulo chamado pelo orquestrador (pipeline.py) ao final de cada Job.
-  - Leitura de manifestos S3 das camadas Bronze, Silver e Gold.
-  - Inclusão de métricas e logs do CloudWatch nos relatórios.
-  - Exibição de custos FinOps Multi-Cloud consolidados (AWS Glue + GCP Scan + Egress) no cabeçalho e detalhados na Seção 5.
+- Leitura de manifestos S3 das camadas Bronze, Silver e Gold.
+- Inclusão de métricas e logs do CloudWatch nos relatórios.
+- Exibição de custos FinOps Multi-Cloud consolidados (AWS Glue + GCP Scan + Egress) no cabeçalho e detalhados na Seção 5.
 ===============================================================================
 """
 
@@ -222,26 +222,67 @@ def _build_gold_summary(manifest_data: dict):
     in_rows = _format_manifest_metric(
         manifest_data.get("input_rows_silver"), skipped, lambda value: f"{value:,}"
     )
-    out_ind = _format_manifest_metric(
-        manifest_data.get("output_rows_indicadores"),
-        skipped,
-        lambda value: f"{value:,}",
-    )
-    out_metas = _format_manifest_metric(
-        manifest_data.get("output_rows_metas"), skipped, lambda value: f"{value:,}"
-    )
-    out_feat = _format_manifest_metric(
-        manifest_data.get("output_rows_features"), skipped, lambda value: f"{value:,}"
-    )
-    indicator_breakdown = _format_level_counts(
-        manifest_data.get("output_rows_indicadores_by_level", {})
-    )
-    meta_breakdown = _format_level_counts(
-        manifest_data.get("output_rows_metas_by_level", {})
-    )
-    feature_breakdown = _format_level_counts(
-        manifest_data.get("output_rows_features_by_level", {})
-    )
+
+    dataset_counts = manifest_data.get("output_rows_by_dataset")
+    if isinstance(dataset_counts, dict) and dataset_counts:
+        desempenho_keys = [
+            key
+            for key in ("desempenho_municipios", "desempenho_ufs", "desempenho_brasil")
+            if key in dataset_counts
+        ]
+        desempenho_counts = {key: dataset_counts[key] for key in desempenho_keys}
+        desempenho_total = (
+            sum(desempenho_counts.values()) if desempenho_counts else None
+        )
+        out_metas = _format_manifest_metric(
+            desempenho_total, skipped, lambda value: f"{value:,}"
+        )
+        meta_breakdown = _format_level_counts(desempenho_counts)
+
+        feat_counts = (
+            {"alunos_features": dataset_counts["alunos_features"]}
+            if "alunos_features" in dataset_counts
+            else {}
+        )
+        out_feat = _format_manifest_metric(
+            dataset_counts.get("alunos_features"), skipped, lambda value: f"{value:,}"
+        )
+        feature_breakdown = _format_level_counts(feat_counts)
+
+        ind_counts = {
+            key: value
+            for key, value in dataset_counts.items()
+            if key not in desempenho_counts and key != "alunos_features"
+        }
+        out_ind = _format_manifest_metric(
+            sum(ind_counts.values()) if ind_counts else None,
+            skipped,
+            lambda value: f"{value:,}",
+        )
+        indicator_breakdown = _format_level_counts(ind_counts)
+    else:
+        ind_counts = {}
+        out_ind = _format_manifest_metric(
+            manifest_data.get("output_rows_indicadores"),
+            skipped,
+            lambda value: f"{value:,}",
+        )
+        out_metas = _format_manifest_metric(
+            manifest_data.get("output_rows_metas"), skipped, lambda value: f"{value:,}"
+        )
+        out_feat = _format_manifest_metric(
+            manifest_data.get("output_rows_features"), skipped, lambda value: f"{value:,}"
+        )
+        indicator_breakdown = _format_level_counts(
+            manifest_data.get("output_rows_indicadores_by_level", {})
+        )
+        meta_breakdown = _format_level_counts(
+            manifest_data.get("output_rows_metas_by_level", {})
+        )
+        feature_breakdown = _format_level_counts(
+            manifest_data.get("output_rows_features_by_level", {})
+        )
+
     cv_status = _format_cross_validation_status(manifest_data, skipped)
     meta_ref = manifest_data.get("target_meta_pactuada", "80.0%")
     gold_prefixes = manifest_data.get("gold_s3_prefixes", {})
@@ -250,12 +291,19 @@ def _build_gold_summary(manifest_data: dict):
         if gold_prefixes
         else f"`s3://{FULL_BUCKET_NAME}/gold/`"
     )
+
+    indicadores_row = ""
+    if not (isinstance(dataset_counts, dict) and dataset_counts) or ind_counts:
+        indicadores_row = (
+            f"| **Indicadores Ponderados (Município/UF/Brasil)** | **{out_ind}** | "
+            f"{indicator_breakdown or 'Agregação ponderada pelo peso do aluno'} |\n"
+        )
+
     content = f"""| Métrica Analítica / Governança | Valor Registrado | Observação de Engenharia |
 | :--- | :---: | :--- |
 | **Linhas Lidas da Silver** | **{in_rows}** | Registros curados da tabela `alunos_curado` |
-| **Indicadores Ponderados (Município/UF/Brasil)** | **{out_ind}** | {indicator_breakdown or "Agregação ponderada pelo peso do aluno"} |
-| **Comparativos de Metas (Município/UF/Brasil)** | **{out_metas}** | {meta_breakdown or "Comparação com a meta oficial de 80%"} |
-| **Feature Stores (Município/UF/Brasil)** | **{out_feat}** | {feature_breakdown or "Registros gravados nos conjuntos de características"} |
+{indicadores_row}| **Desempenho e Metas (Município/UF/Brasil)** | **{out_metas}** | {meta_breakdown or "Comparação com a meta anual pactuada (meta_alfabetizacao_YYYY)"} |
+| **Feature Store (`gold_alunos_features`)** | **{out_feat}** | {feature_breakdown or "Registros gravados no conjunto de características"} |
 | **Validação Cruzada (Microdado vs. Inep)** | **{cv_status}** | Batimento da taxa recalculada vs. oficial |
 | **Meta Oficial de Referência** | **{meta_ref}** | Meta pactuada selecionada por ano, rede e geografia |
 | **Destinos S3 Gold** | {destinations} | Localização dos conjuntos de saída |

@@ -159,8 +159,6 @@ def sync_gold_features_locally():
     - data/features/gold_desempenho_ufs.parquet
     - data/features/gold_desempenho_brasil.parquet
     - data/features/gold_alunos_features.parquet
-    - data/features/gold_indicadores_uf.parquet
-    - data/features/gold_indicadores_brasil.parquet
     """
     print("\n--------------------------------------------------")
     print(
@@ -177,8 +175,6 @@ def sync_gold_features_locally():
         "gold_desempenho_ufs": "gold/gold_desempenho_ufs/",
         "gold_desempenho_brasil": "gold/gold_desempenho_brasil/",
         "gold_alunos_features": "gold/gold_alunos_features/",
-        "gold_indicadores_uf": "gold/gold_indicadores_uf/",
-        "gold_indicadores_brasil": "gold/gold_indicadores_brasil/",
     }
 
     for dataset_name, s3_prefix in gold_datasets.items():

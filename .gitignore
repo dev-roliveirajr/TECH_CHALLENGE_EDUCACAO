@@ -225,3 +225,7 @@ __marimo__/
 
 # Credentials
 gcp_key.json
+
+# Data Features
+/data/features/*
+!/data/features/data_features_readme.md

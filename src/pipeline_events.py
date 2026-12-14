@@ -357,8 +357,6 @@ def sync_gold_features_locally():
         "gold_desempenho_ufs": "gold/gold_desempenho_ufs/",
         "gold_desempenho_brasil": "gold/gold_desempenho_brasil/",
         "gold_alunos_features": "gold/gold_alunos_features/",
-        "gold_indicadores_uf": "gold/gold_indicadores_uf/",
-        "gold_indicadores_brasil": "gold/gold_indicadores_brasil/",
     }
 
     try:

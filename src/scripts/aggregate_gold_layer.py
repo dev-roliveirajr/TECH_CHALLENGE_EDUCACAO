@@ -97,8 +97,6 @@ gold_paths = {
     "desempenho_ufs": f"{GOLD_PATH}gold_desempenho_ufs/",
     "desempenho_brasil": f"{GOLD_PATH}gold_desempenho_brasil/",
     "alunos_features": f"{GOLD_PATH}gold_alunos_features/",
-    "indicadores_uf": f"{GOLD_PATH}gold_indicadores_uf/",
-    "indicadores_brasil": f"{GOLD_PATH}gold_indicadores_brasil/",
 }
 
 # Check de Short-Circuit para a Gold se a Silver deu SKIPPED e a Gold já existe
@@ -283,8 +281,6 @@ def _register_gold_tables(replace_existing=False):
         ("gold_desempenho_ufs", "desempenho_ufs"),
         ("gold_desempenho_brasil", "desempenho_brasil"),
         ("gold_alunos_features", "alunos_features"),
-        ("gold_indicadores_uf", "indicadores_uf"),
-        ("gold_indicadores_brasil", "indicadores_brasil"),
     ]
 
     for table_name, dataset_name in catalog_tables:
@@ -385,8 +381,29 @@ else:
         F.col("proficiencia").isNotNull() & F.col("peso_aluno").isNotNull()
     ).withColumn("rede", F.col("rede").cast("string"))
 
+    # Regras de elegibilidade obrigatórias por granularidade de desempenho
+    df_avaliados_mun = df_avaliados.filter(
+        F.col("ano").isNotNull()
+        & F.col("id_municipio").isNotNull()
+        & (F.trim(F.col("id_municipio").cast("string")) != "")
+        & F.col("rede").isNotNull()
+        & (F.trim(F.col("rede").cast("string")) != "")
+    )
+    df_avaliados_uf = df_avaliados.filter(
+        F.col("ano").isNotNull()
+        & F.col("sigla_uf").isNotNull()
+        & (F.trim(F.col("sigla_uf").cast("string")) != "")
+        & F.col("rede").isNotNull()
+        & (F.trim(F.col("rede").cast("string")) != "")
+    )
+    df_avaliados_brasil = df_avaliados.filter(
+        F.col("ano").isNotNull()
+        & F.col("rede").isNotNull()
+        & (F.trim(F.col("rede").cast("string")) != "")
+    )
+
     df_indicadores_mun = aggregate_indicators(
-        attach_official_municipal_rates(df_avaliados, df_municipality_dimension),
+        attach_official_municipal_rates(df_avaliados_mun, df_municipality_dimension),
         [
             "id_municipio",
             "sigla_uf",
@@ -399,22 +416,22 @@ else:
         "taxa_alfabetizacao_municipio",
     )
     df_indicadores_uf = aggregate_indicators(
-        attach_official_uf_rates(df_avaliados, df_uf_dimension),
+        attach_official_uf_rates(df_avaliados_uf, df_uf_dimension),
         ["sigla_uf", "ano", "rede", "rede_descricao", "serie", "serie_descricao"],
         "taxa_alfabetizacao_uf",
     )
     df_indicadores_brasil = aggregate_indicators(
-        df_avaliados,
-        ["ano", "rede", "serie"],
+        df_avaliados_brasil,
+        ["ano", "rede", "rede_descricao", "serie", "serie_descricao"],
     )
     df_indicadores_uf_public = aggregate_public_indicators(
-        df_avaliados,
+        df_avaliados_uf,
         ["sigla_uf", "ano", "rede_descricao", "serie", "serie_descricao"],
         uf_dimension=df_uf_dimension,
     )
     df_indicadores_brasil_public = aggregate_public_indicators(
-        df_avaliados,
-        ["ano", "serie"],
+        df_avaliados_brasil,
+        ["ano", "rede_descricao", "serie", "serie_descricao"],
     )
 
     # 3. Validação cruzada bloqueante no nível municipal.
@@ -481,8 +498,8 @@ else:
         ["ano", "rede", "serie"],
     ).select(
         "ano",
-        "rede",
-        "serie",
+        "rede_descricao",
+        "serie_descricao",
         "total_alunos_avaliados",
         "soma_peso_amostral",
         "soma_peso_alfabetizados",
@@ -521,8 +538,6 @@ else:
         "desempenho_ufs": df_desempenho_ufs,
         "desempenho_brasil": df_desempenho_brasil,
         "alunos_features": df_alunos_features,
-        "indicadores_uf": df_indicadores_uf,
-        "indicadores_brasil": df_indicadores_brasil,
     }
     dataset_counts = {
         name: dataframe.count() for name, dataframe in gold_datasets.items()

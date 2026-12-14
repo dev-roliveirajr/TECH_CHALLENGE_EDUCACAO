@@ -21,7 +21,7 @@ FEATURE_COLUMNS = [
     "alfabetizado",
 ]
 
-GOLD_TRANSFORM_VERSION = "2026-12-gold-desempenho-alunos-features-v8"
+GOLD_TRANSFORM_VERSION = "2026-12-gold-desempenho-alunos-features-v9"
 
 
 def aggregate_indicators(
