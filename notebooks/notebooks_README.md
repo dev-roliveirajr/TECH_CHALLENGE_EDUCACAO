@@ -1,46 +1,44 @@
-# 📓 Notebooks de Análise Exploratória & Visualizações (EDA)
+# Notebooks de inspeção e análise exploratória
 
-Esta pasta contém um notebook Jupyter para análise dos dados consolidados na **Camada Gold**.
+Os notebooks incluem a simulação e validação das camadas Bronze e Silver no S3, a inspeção dos schemas Parquet da camada Bronze e a análise exploratória dos datasets Gold sincronizados para `data/`.
 
----
+## Notebooks disponíveis
 
-##  Como Executar
+- `01_bronze_ingestion.ipynb`: executa e valida a ingestão Bronze das 8 entidades do BigQuery (`basedosdados.br_inep_avaliacao_alfabetizacao` + `basedosdados.br_bd_diretorios_brasil.municipio`), rotulagem `_source = 'basededados_bigquery'`, FinOps Multi-Cloud e inspeção Parquet no S3.
+- `02_silver_processing.ipynb`: reproduz o processamento Silver com Delta Lake, preparando `silver_dim_municipio` (com `amazonia_legal` booleano e `_source_date_ref`), `silver_dim_uf`, `silver_alunos_curado` e os *Quality Gates* bloqueantes (`check_join_ratio`, `check_uniqueness` e `check_null_threshold`).
+- `inspect_bronze_schemas.ipynb`: imprime o schema das oito entidades Bronze diretamente dos prefixos S3 e mede a correspondência e chaves duplicadas dos joins da Silver.
+- `gold_analytics.ipynb`: análise exploratória dos quatro datasets Gold sincronizados em `data/`.
 
-### Pré-requisito
-Antes de abrir o notebook, execute o pipeline para gerar os arquivos em `data/features/`:
+> **Ambiente:** utilize o kernel `.venv` do projeto com as credenciais AWS e o bucket configurados no `.env`.
 
-```bash
-# Executa a esteira end-to-end (Bronze -> Silver -> Gold -> Sync Local)
-python src/pipeline.py
-```
+## Como executar `gold_analytics.ipynb`
 
-### 2. Abrindo o Notebook
-Após a conclusão da pipeline, inicie a interface do Jupyter em seu ambiente virtual:
+1. Execute a pipeline batch para gerar e sincronizar os datasets em `data/` (arquivos `.parquet` ignorados pelo `.gitignore`):
 
 ```bash
-jupyter notebook notebooks/eda_analytics.ipynb
+python src/pipeline_batch.py
 ```
 
----
+2. Abra o notebook:
 
-## Estrutura e conteúdo do notebook (`eda_analytics.ipynb`)
+```bash
+jupyter notebook notebooks/gold_analytics.ipynb
+```
 
-1. **Carregamento das Feature Stores**: Leitura dos Parquets de município, UF e Brasil.
-2. **Visão Executiva Municipal**: Gráfico de rosca do status frente à meta oficial de **80,0%**, na rede Municipal (`"3"`), no último ano oficial disponível.
-3. **Ranking das UFs**: Gráfico de barras da taxa ponderada da rede Pública (`"5"`) no último ano oficial disponível, comparada à meta oficial.
-4. **Evolução Nacional**: Série dos anos oficiais frente à meta de 80%; registros sintéticos de teste aparecem separados, sem conexão à série oficial.
-5. **Distribuição Municipal**: Histograma das taxas municipais no último ano oficial disponível.
-6. **Matriz de Correlação**: Heatmap das relações entre volume de alunos, proficiência e taxas recalculadas.
+## Conteúdo de `gold_analytics.ipynb`
 
----
+1. Carregamento separado dos comparativos Gold (`gold_desempenho_municipios.parquet`, `gold_desempenho_ufs.parquet`, `gold_desempenho_brasil.parquet`) e da Feature Store em nível de aluno (`gold_alunos_features.parquet`).
+2. Status municipal em relação à meta pactuada do próprio ano (`status_meta_ano`).
+3. Ranking de UFs na rede `"Pública"` com taxas recalculadas e metas anuais (`meta_alfabetizacao_ano`).
+4. Evolução nacional das taxas e metas anuais disponíveis.
+5. Distribuição municipal do gap para a meta anual (`gap_meta_ano_pp`).
+6. Correlação entre variáveis descritivas em nível de aluno elegível (`proficiencia`, `peso_aluno`, indicadores municipais e estaduais), validando a ausência de colunas de meta/gap/status na Feature Store.
 
-## Governança e regras de dados
+## Regras e limitações
 
-* A análise utiliza os dados disponíveis em `data/features/`.
-* A taxa de alfabetização é calculada como média ponderada pelo peso amostral (`peso_aluno`).
-* A variável alvo (`rotulo_alvo`) deve ser separada das variáveis explicativas durante o treinamento dos modelos.
-* As features e os indicadores são publicados em arquivos separados por nível geográfico.
-* As comparações usam exclusivamente a meta oficial de 80% em 2030; não há meta aspiracional.
-* As visões públicas de UF e Brasil usam a Feature Store gerada pela soma ponderada das redes Estadual (`"2"`) e Municipal (`"3"`), identificada como rede `"5"`.
-* Eventos emitidos pelos geradores são sintéticos; os registros desses testes não representam resultados oficiais do Inep.
-* No snapshot atual, os anos oficiais são 2023 e 2024. Os registros sintéticos de 2025 e 2026 são excluídos dos rankings, da distribuição municipal e da correlação; a evolução nacional os exibe apenas como pontos de teste separados.
+- A taxa de alfabetização é calculada como média ponderada por `peso_aluno`.
+- As metas variam por ano e geografia (`meta_alfabetizacao_YYYY`); 80% é exclusivamente a meta pactuada de 2030 (`meta_alfabetizacao_2030`).
+- A meta pública de UF/Brasil compara com a taxa agregada das redes Estadual (`"2"`) e Municipal (`"3"`), identificada como rede `"5"` (`rede_descricao = "Pública"`).
+- Metas são compartilhadas entre séries, mas taxa, gap e status permanecem separados por série.
+- `_source` é mantido na Silver para rastreabilidade. A Gold agrega os registros ativos por chave analítica, sem separar taxas ou comparativos por proveniência; após um upsert, eventos válidos participam dos mesmos agregados.
+- `gold_alunos_features` contém apenas alunos elegíveis (`proficiencia` e `peso_aluno` preenchidos, além de `ano`, `id_municipio`, `sigla_uf` e `rede` válidos). O notebook não constrói o dataset de treino nem define as features do modelo da Fase 3.

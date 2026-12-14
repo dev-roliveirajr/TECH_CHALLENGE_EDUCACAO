@@ -241,3 +241,452 @@ def test_deduplicate_by_window_active_deduplication(spark_session):
     aluno_1_row = df_dedup.filter("id_aluno == '13015851'").collect()[0]
     assert aluno_1_row["proficiencia"] == 750.5
     assert aluno_1_row["_ingested_at"] == "2026-10-28T12:00:00"
+
+
+def test_standardize_dictionary_fields_keeps_key_and_adds_nominal_value(
+    spark_session,
+):
+    from common.quality_lib import standardize_dictionary_fields
+
+    dictionary_rows = [
+        ("alunos", "rede", "3", "Municipal"),
+        ("alunos", "serie", "2", "2° ano do Ensino Fundamental"),
+        ("alunos", "presenca", "0", "Ausente"),
+        ("alunos", "presenca", "1", "Presente"),
+    ]
+    dictionary = spark_session.createDataFrame(
+        dictionary_rows, ["id_tabela", "nome_coluna", "chave", "valor"]
+    )
+    dataframe = spark_session.createDataFrame(
+        [
+            ("3", "2", "1"),
+            ("Municipal", "2", "0"),
+        ],
+        ["rede", "serie", "presenca"],
+    )
+
+    standardized = standardize_dictionary_fields(
+        dataframe,
+        dictionary,
+        source_table="alunos",
+        columns=["rede", "serie", "presenca"],
+    )
+
+    rows = standardized.orderBy("presenca").collect()
+    assert rows[0]["rede"] == "3"
+    assert rows[0]["rede_descricao"] == "Municipal"
+    assert rows[0]["serie"] == "2"
+    assert rows[0]["serie_descricao"] == "2° ano do Ensino Fundamental"
+    assert rows[0]["presenca_descricao"] == "Ausente"
+    assert rows[1]["rede"] == "3"
+    assert rows[1]["rede_descricao"] == "Municipal"
+    assert rows[1]["presenca_descricao"] == "Presente"
+
+
+def test_standardize_dictionary_fields_rejects_unmapped_non_null_values(
+    spark_session,
+):
+    from common.quality_lib import standardize_dictionary_fields
+
+    dictionary = spark_session.createDataFrame(
+        [("alunos", "rede", "3", "Municipal")],
+        ["id_tabela", "nome_coluna", "chave", "valor"],
+    )
+    dataframe = spark_session.createDataFrame([("9",)], ["rede"])
+
+    with pytest.raises(ValueError, match="sem correspondência no dicionário"):
+        standardize_dictionary_fields(
+            dataframe,
+            dictionary,
+            source_table="alunos",
+            columns=["rede"],
+        )
+
+
+def test_standardize_dictionary_fields_rejects_conflicting_dictionary_values(
+    spark_session,
+):
+    from common.quality_lib import standardize_dictionary_fields
+
+    dictionary = spark_session.createDataFrame(
+        [
+            ("alunos", "rede", "3", "Municipal"),
+            ("alunos", "rede", "3", "Rede Municipal"),
+        ],
+        ["id_tabela", "nome_coluna", "chave", "valor"],
+    )
+    dataframe = spark_session.createDataFrame([("3",)], ["rede"])
+
+    with pytest.raises(ValueError, match="valores nominais conflitantes"):
+        standardize_dictionary_fields(
+            dataframe,
+            dictionary,
+            source_table="alunos",
+            columns=["rede"],
+        )
+
+
+def test_standardize_dictionary_fields_uses_dictionary_label_for_input_alias(
+    spark_session,
+):
+    from common.quality_lib import standardize_dictionary_fields
+
+    dictionary = spark_session.createDataFrame(
+        [("municipio", "rede", "5", "Pública (Estadual e Municipal)")],
+        ["id_tabela", "nome_coluna", "chave", "valor"],
+    )
+    dataframe = spark_session.createDataFrame([("Pública",)], ["rede"])
+
+    standardized = standardize_dictionary_fields(
+        dataframe,
+        dictionary,
+        source_table="municipio",
+        columns=["rede"],
+        input_aliases={"Pública": "5"},
+    ).first()
+
+    assert standardized["rede"] == "5"
+    assert standardized["rede_descricao"] == "Pública (Estadual e Municipal)"
+
+
+def test_enrich_municipality_dimension_preserves_rows_and_adds_attributes(
+    spark_session,
+):
+    from common.quality_lib import enrich_municipality_dimension
+
+    municipality = spark_session.createDataFrame(
+        [("1100015", 2024), ("1100023", 2024)],
+        ["id_municipio", "ano"],
+    )
+    directory = spark_session.createDataFrame(
+        [("1100015", "Alta Floresta d'Oeste", 0)],
+        ["id_municipio", "nome", "capital_uf"],
+    )
+
+    enriched = enrich_municipality_dimension(
+        municipality,
+        directory,
+        {"nome": "nome_municipio", "capital_uf": "capital_uf"},
+    )
+
+    assert enriched.count() == municipality.count()
+    rows = {row["id_municipio"]: row for row in enriched.collect()}
+    assert rows["1100015"]["nome_municipio"] == "Alta Floresta d'Oeste"
+    assert rows["1100015"]["capital_uf"] == 0
+    assert rows["1100023"]["nome_municipio"] is None
+
+
+def test_add_source_update_date_derives_date_from_bronze_partition_columns(
+    spark_session,
+):
+    from common.quality_lib import add_source_update_date
+
+    municipality = spark_session.createDataFrame(
+        [("1100015", 2024, 11, 30)],
+        ["id_municipio", "ref_ano", "ref_mes", "ref_dia"],
+    )
+
+    enriched = add_source_update_date(municipality)
+    row = enriched.first()
+
+    assert enriched.schema["_source_date_ref"].dataType.simpleString() == "date"
+    assert str(row["_source_date_ref"]) == "2024-11-30"
+
+
+def test_enrich_municipality_dimension_rejects_duplicate_directory_keys(
+    spark_session,
+):
+    from common.quality_lib import enrich_municipality_dimension
+
+    municipality = spark_session.createDataFrame([("1100015",)], ["id_municipio"])
+    directory = spark_session.createDataFrame(
+        [("1100015", "A"), ("1100015", "B")],
+        ["id_municipio", "nome"],
+    )
+
+    with pytest.raises(ValueError, match="mais de uma linha"):
+        enrich_municipality_dimension(
+            municipality, directory, {"nome": "nome_municipio"}
+        )
+
+
+def test_build_municipality_geography_lookup_collapses_repeated_dimension_rows(
+    spark_session,
+):
+    from common.quality_lib import build_municipality_geography_lookup
+
+    municipality = spark_session.createDataFrame(
+        [
+            ("1100015", "RO", "Alta Floresta d'Oeste", 2023),
+            ("1100015", "RO", "Alta Floresta d'Oeste", 2024),
+        ],
+        ["id_municipio", "sigla_uf", "nome_municipio", "ano"],
+    )
+
+    lookup = build_municipality_geography_lookup(municipality)
+
+    assert lookup.count() == 1
+
+
+def test_build_municipality_geography_lookup_rejects_conflicting_names(
+    spark_session,
+):
+    from common.quality_lib import build_municipality_geography_lookup
+
+    municipality = spark_session.createDataFrame(
+        [
+            ("1100015", "RO", "Alta Floresta d'Oeste"),
+            ("1100015", "RO", "Nome conflitante"),
+        ],
+        ["id_municipio", "sigla_uf", "nome_municipio"],
+    )
+
+    with pytest.raises(ValueError, match="mais de uma combinação"):
+        build_municipality_geography_lookup(municipality)
+
+
+def test_project_curated_students_enforces_exact_schema_and_types(spark_session):
+    from common.quality_lib import project_curated_students
+
+    dataframe = spark_session.createDataFrame(
+        [
+            (
+                2024,
+                "aluno-1",
+                "1100015",
+                "escola-1",
+                "3",
+                "2",
+                "1",
+                "1",
+                "1",
+                "0",
+                750.55,
+                0.123456,
+                "RO",
+                "Alta Floresta d'Oeste",
+                "Municipal",
+                "2° ano do Ensino Fundamental",
+                "Presente",
+                "Prova preenchida",
+                "Não",
+                2024,
+                11,
+                30,
+                "basededados_bigquery",
+                "2024-11-30T12:15:00Z",
+                "2024-12-01 10:00:00",
+            )
+        ],
+        [
+            "ano",
+            "id_aluno",
+            "id_municipio",
+            "id_escola",
+            "rede",
+            "serie",
+            "caderno",
+            "presenca",
+            "preenchimento_caderno",
+            "alfabetizado",
+            "proficiencia",
+            "peso_aluno",
+            "sigla_uf",
+            "nome_municipio",
+            "rede_descricao",
+            "serie_descricao",
+            "presenca_descricao",
+            "preenchimento_caderno_descricao",
+            "alfabetizado_descricao",
+            "ref_ano",
+            "ref_mes",
+            "ref_dia",
+            "_source",
+            "_ingested_at",
+            "_processed_silver_at",
+        ],
+    )
+
+    projected = project_curated_students(dataframe)
+    row = projected.first()
+
+    assert projected.columns == [
+        "ano",
+        "id_aluno",
+        "id_municipio",
+        "id_escola",
+        "rede",
+        "rede_descricao",
+        "serie",
+        "serie_descricao",
+        "caderno",
+        "presenca",
+        "presenca_descricao",
+        "preenchimento_caderno",
+        "preenchimento_caderno_descricao",
+        "alfabetizado",
+        "alfabetizado_descricao",
+        "proficiencia",
+        "peso_aluno",
+        "sigla_uf",
+        "nome_municipio",
+        "_source_date_ref",
+        "_source",
+        "_ingested_at",
+        "_processed_silver_at",
+    ]
+    assert projected.schema["ano"].dataType.simpleString() == "int"
+    assert projected.schema["proficiencia"].dataType.simpleString() == "decimal(10,2)"
+    assert projected.schema["peso_aluno"].dataType.simpleString() == "decimal(12,6)"
+    assert projected.schema["_source_date_ref"].dataType.simpleString() == "date"
+    assert projected.schema["_ingested_at"].dataType.simpleString() == "timestamp"
+    assert row["rede"] == 3
+    assert row["rede_descricao"] == "Municipal"
+    assert row["presenca"] == 1
+    assert row["presenca_descricao"] == "Presente"
+    assert str(row["proficiencia"]) == "750.55"
+    assert str(row["peso_aluno"]) == "0.123456"
+    assert str(row["_source_date_ref"]) == "2024-11-30"
+
+
+def test_project_curated_students_rejects_unrepresentable_integer_values(
+    spark_session,
+):
+    from common.quality_lib import project_curated_students
+
+    dataframe = spark_session.createDataFrame(
+        [
+            (
+                2024,
+                "aluno-1",
+                "1100015",
+                "escola-1",
+                "3",
+                "2",
+                "letra",
+                "1",
+                "1",
+                "0",
+                750.55,
+                0.123456,
+                "RO",
+                "Alta Floresta d'Oeste",
+                "Municipal",
+                "2° ano do Ensino Fundamental",
+                "Presente",
+                "Prova preenchida",
+                "Não",
+                2024,
+                11,
+                30,
+                "basededados_bigquery",
+                "2024-11-30T12:15:00Z",
+                "2024-12-01 10:00:00",
+            )
+        ],
+        [
+            "ano",
+            "id_aluno",
+            "id_municipio",
+            "id_escola",
+            "rede",
+            "serie",
+            "caderno",
+            "presenca",
+            "preenchimento_caderno",
+            "alfabetizado",
+            "proficiencia",
+            "peso_aluno",
+            "sigla_uf",
+            "nome_municipio",
+            "rede_descricao",
+            "serie_descricao",
+            "presenca_descricao",
+            "preenchimento_caderno_descricao",
+            "alfabetizado_descricao",
+            "ref_ano",
+            "ref_mes",
+            "ref_dia",
+            "_source",
+            "_ingested_at",
+            "_processed_silver_at",
+        ],
+    )
+
+    with pytest.raises(ValueError, match="incompatíveis com os tipos"):
+        project_curated_students(dataframe)
+
+
+# Cobertura direta dos helpers extraídos de standardize_dictionary_fields.
+def test_dictionary_schema_helper_rejects_missing_required_columns(spark_session):
+    from common.quality_lib import _validate_dictionary_schema
+
+    dictionary = spark_session.createDataFrame([("alunos",)], ["id_tabela"])
+    with pytest.raises(ValueError, match="colunas obrigatórias"):
+        _validate_dictionary_schema(dictionary)
+
+
+def test_dictionary_target_helper_rejects_missing_and_reserved_columns(spark_session):
+    from common.quality_lib import _validate_dictionary_target
+
+    dataframe = spark_session.createDataFrame([("3",)], ["rede"])
+    with pytest.raises(ValueError, match="não existe"):
+        _validate_dictionary_target(dataframe, "alunos", "serie")
+    with pytest.raises(ValueError, match="já existe"):
+        _validate_dictionary_target(
+            dataframe.withColumn(
+                "rede_descricao", __import__("pyspark").sql.functions.lit("Municipal")
+            ),
+            "alunos",
+            "rede",
+        )
+
+
+def test_build_dictionary_mappings_rejects_empty_and_conflicting_mapping(spark_session):
+    from common.quality_lib import _build_dictionary_mappings
+
+    empty = spark_session.createDataFrame(
+        [], "id_tabela string, nome_coluna string, chave string, valor string"
+    )
+    with pytest.raises(ValueError, match="não contém valores"):
+        _build_dictionary_mappings(empty, "alunos", "rede")
+    conflict = spark_session.createDataFrame(
+        [("alunos", "rede", "3", "Municipal"), ("alunos", "rede", "3", "Estadual")],
+        ["id_tabela", "nome_coluna", "chave", "valor"],
+    )
+    with pytest.raises(ValueError, match="conflitantes"):
+        _build_dictionary_mappings(conflict, "alunos", "rede")
+
+
+def test_build_dictionary_aliases_rejects_ambiguous_alias(spark_session):
+    from common.quality_lib import _build_dictionary_mappings, _build_dictionary_aliases
+
+    dictionary = spark_session.createDataFrame(
+        [("alunos", "rede", "3", "Municipal"), ("alunos", "rede", "4", "Estadual")],
+        ["id_tabela", "nome_coluna", "chave", "valor"],
+    )
+    mappings = _build_dictionary_mappings(dictionary, "alunos", "rede")
+    with pytest.raises(ValueError, match="ambígua"):
+        _build_dictionary_aliases(mappings, "alunos", "rede", {"Municipal": "4"})
+
+
+def test_build_single_dictionary_alias_rejects_unknown_key(spark_session):
+    from common.quality_lib import (
+        _build_dictionary_mappings,
+        _build_single_dictionary_alias,
+    )
+
+    dictionary = spark_session.createDataFrame(
+        [("alunos", "rede", "3", "Municipal")],
+        ["id_tabela", "nome_coluna", "chave", "valor"],
+    )
+    mappings = _build_dictionary_mappings(dictionary, "alunos", "rede")
+    with pytest.raises(ValueError, match="chave inexistente"):
+        _build_single_dictionary_alias(mappings, "Município", "9", "alunos", "rede")
+
+
+def test_validate_dictionary_matches_returns_dataframe_when_no_flags(spark_session):
+    from common.quality_lib import _validate_dictionary_matches
+
+    dataframe = spark_session.createDataFrame([("3",)], ["rede"])
+    assert _validate_dictionary_matches(dataframe, "alunos", ["rede"], []) is dataframe

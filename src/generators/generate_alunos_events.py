@@ -85,14 +85,14 @@ def generate_single_aluno_event(custom_aluno_id=None, custom_municipio_id=None):
         "id_escola": str(random.randint(60000000, 69999999)),
         "ano": random.randint(2024, 2026),
         "serie": "2",
-        "rede": random.choice(["2", "3"]),  # 2=Estadual, 3=Municipal
+        "rede": random.choice(["2", "3", "4", "5"]),  # 2=Estadual, 3=Municipal
         "caderno": "1",
         "presenca": "1",
         "preenchimento_caderno": "1",
         "alfabetizado": alfabetizado,
         "proficiencia": proficiencia,
         "peso_aluno": 1.0,
-        "_source": "streaming_live_simulation",
+        "_source": "streaming_event",
     }
     return payload
 

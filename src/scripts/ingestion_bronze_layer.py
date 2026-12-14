@@ -4,9 +4,11 @@ JOB AWS GLUE - CAMADA BRONZE (src/scripts/ingestion_bronze_layer.py)
 ===============================================================================
 Descrição: Ingestão das tabelas do BigQuery para o Amazon S3 na Camada Bronze.
 Operações:
-  - Credenciais GCP via AWS Secrets Manager.
-  - Verificação de versão por metadados do BigQuery e estado registrado no S3.
-  - Particionamento de saída baseado em metadados de tamanho e configuração Spark.
+- Credenciais GCP via AWS Secrets Manager.
+- Verificação de versão por metadados do BigQuery e estado registrado no S3.
+- Métricas FinOps Multi-Cloud dinâmicas (Varredura BQ + Egress GCP -> AWS).
+- Rotulagem com _source='basededados_bigquery'.
+- Particionamento de saída baseado em metadados de tamanho e configuração Spark.
 ===============================================================================
 """
 
@@ -74,11 +76,58 @@ BRONZE_BASE_PATH = f"s3://{S3_BUCKET}/bronze"
 AUDIT_BASE_PATH = "auditoria/bronze"
 SOURCE_STATE_PREFIX = f"{AUDIT_BASE_PATH}/source_versions"
 AWS_REGION = os.getenv("AWS_DEFAULT_REGION", os.getenv("AWS_REGION", "us-east-1"))
+S3_CLIENT = boto3.client("s3", region_name=AWS_REGION)
 SECRET_NAME = os.getenv(
     "GCP_BIGQUERY_KEY_SECRET_NAME", "pipeline-educacao/gcp/bigquery"
 )
 TARGET_FILE_SIZE_MB = 128.0  # Tamanho alvo ideal por bloco Parquet no Data Lake
 METADATA_COLUMNS = {"_ingested_at", "_source", "ref_ano", "ref_mes", "ref_dia"}
+
+# Parâmetros de Precificação FinOps Multi-Cloud carregados via .env / Ambiente
+FINOPS_GCP_BQ_SCAN_COST_USD_PER_TB = float(
+    os.getenv("FINOPS_GCP_BQ_SCAN_COST_USD_PER_TB", "6.25")
+)
+FINOPS_GCP_EGRESS_COST_USD_PER_GB = float(
+    os.getenv("FINOPS_GCP_EGRESS_COST_USD_PER_GB", "0.12")
+)
+
+# Identificação de origem do dado ingerido
+SOURCE_DATA = "basededados_bigquery"
+dataset_inep = "basedosdados.br_inep_avaliacao_alfabetizacao"
+dataset_distritos_br = "basedosdados.br_bd_diretorios_brasil"
+
+ENTITY_TABLES = {
+    "alunos": f"{dataset_inep}.alunos",
+    "uf": f"{dataset_inep}.uf",
+    "municipio": f"{dataset_inep}.municipio",
+    "meta_alfabetizacao_brasil": f"{dataset_inep}.meta_alfabetizacao_brasil",
+    "meta_alfabetizacao_uf": f"{dataset_inep}.meta_alfabetizacao_uf",
+    "meta_alfabetizacao_municipio": f"{dataset_inep}.meta_alfabetizacao_municipio",
+    "dicionario": f"{dataset_inep}.dicionario",
+    "diretorios_brasil_municipio": f"{dataset_distritos_br}.municipio",
+}
+
+ENTITIES = list(ENTITY_TABLES)
+
+
+def calculate_finops_metrics(num_bytes):
+    """Calcula a estimativa FinOps Multi-Cloud baseada no volume de bytes lidos do BigQuery."""
+    size_mb = num_bytes / (1024.0 * 1024.0)
+    size_gb = num_bytes / (1024.0**3)
+    size_tb = num_bytes / (1024.0**4)
+
+    bq_scan_cost_usd = round(size_tb * FINOPS_GCP_BQ_SCAN_COST_USD_PER_TB, 6)
+    gcp_egress_cost_usd = round(size_gb * FINOPS_GCP_EGRESS_COST_USD_PER_GB, 6)
+    total_cost_usd = round(bq_scan_cost_usd + gcp_egress_cost_usd, 6)
+
+    return {
+        "size_mb": round(size_mb, 2),
+        "size_gb": round(size_gb, 4),
+        "size_tb": round(size_tb, 6),
+        "bq_scan_cost_usd": bq_scan_cost_usd,
+        "gcp_egress_cost_usd": gcp_egress_cost_usd,
+        "total_cost_usd": total_cost_usd,
+    }
 
 
 def fetch_gcp_credentials_in_memory():
@@ -171,20 +220,6 @@ if gcp_secret_dict:
 else:
     raise RuntimeError("Credenciais GCP não foram carregadas.")
 
-s3_client = boto3.client("s3", region_name=AWS_REGION)
-
-DATASET_BQ = "basedosdados.br_inep_avaliacao_alfabetizacao"
-
-ENTITIES = [
-    "alunos",
-    "uf",
-    "municipio",
-    "meta_alfabetizacao_brasil",
-    "meta_alfabetizacao_uf",
-    "meta_alfabetizacao_municipio",
-    "dicionario",
-]
-
 
 def load_bigquery_table(table_id):
     """Carrega a tabela do BigQuery via Spark Connector."""
@@ -225,7 +260,7 @@ def _parse_source_modified(value):
 def _read_entity_state(entity):
     state_key = f"{SOURCE_STATE_PREFIX}/{entity}.json"
     try:
-        response = s3_client.get_object(Bucket=S3_BUCKET, Key=state_key)
+        response = S3_CLIENT.get_object(Bucket=S3_BUCKET, Key=state_key)
     except ClientError as error:
         error_code = str(error.response.get("Error", {}).get("Code", ""))
         if error_code in {"404", "NoSuchKey", "NotFound"}:
@@ -297,7 +332,7 @@ def _entity_state_has_data(entity, state):
     }
     while True:
         try:
-            response = s3_client.list_objects_v2(**request)
+            response = S3_CLIENT.list_objects_v2(**request)
         except ClientError as error:
             raise RuntimeError(
                 f"Não foi possível verificar os dados Bronze da entidade '{entity}'."
@@ -322,7 +357,7 @@ def _entity_state_has_data(entity, state):
 def _write_entity_state(entity, state):
     state_key = f"{SOURCE_STATE_PREFIX}/{entity}.json"
     try:
-        s3_client.put_object(
+        S3_CLIENT.put_object(
             Bucket=S3_BUCKET,
             Key=state_key,
             Body=json.dumps(state, indent=2, ensure_ascii=False).encode("utf-8"),
@@ -334,9 +369,10 @@ def _write_entity_state(entity, state):
         ) from error
 
 
-def _source_version_matches(state, modified_at, num_rows, num_bytes):
+def _source_version_matches(state, modified_at, num_rows, num_bytes, table_id):
     return (
-        state["source_modified_at"] == modified_at
+        state.get("table_id") == table_id
+        and state["source_modified_at"] == modified_at
         and state["bq_rows"] == num_rows
         and state["source_num_bytes"] == num_bytes
     )
@@ -344,7 +380,7 @@ def _source_version_matches(state, modified_at, num_rows, num_bytes):
 
 def process_entity(entity):
     """Processa a ingestão de uma entidade com particionamento por data."""
-    table_id = f"{DATASET_BQ}.{entity}"
+    table_id = ENTITY_TABLES[entity]
     print(
         f"\n [Entidade {entity.upper()}] Checando metadados no BigQuery: '{table_id}'..."
     )
@@ -357,7 +393,11 @@ def process_entity(entity):
         if not isinstance(num_rows, int) or isinstance(num_rows, bool):
             num_rows = -1
         num_bytes = getattr(table_meta, "num_bytes", 0) or 0
-        size_mb = num_bytes / (1024.0 * 1024.0)
+
+        # Cálculo FinOps Multi-Cloud
+        finops = calculate_finops_metrics(num_bytes)
+        size_mb = finops["size_mb"]
+
         source_modified = _format_source_modified(mod_time)
         source_modified_at = _parse_source_modified(source_modified)
 
@@ -369,16 +409,21 @@ def process_entity(entity):
         if (
             previous_state
             and _source_version_matches(
-                previous_state, source_modified_at, num_rows, num_bytes
+                previous_state, source_modified_at, num_rows, num_bytes, table_id
             )
             and _entity_state_has_data(entity, previous_state)
         ):
             print(f"    [{entity.upper()}] A versão atual já está registrada no S3.")
+            prev_finops = previous_state.get("finops", finops)
             return {
                 "entity": entity,
+                "table_id": table_id,
+                "source": SOURCE_DATA,
                 "bq_rows": previous_state["bq_rows"],
                 "s3_rows": None,
-                "size_mb": previous_state.get("size_mb"),
+                "size_mb": previous_state.get("size_mb", size_mb),
+                "cost_usd": prev_finops.get("total_cost_usd", finops["total_cost_usd"]),
+                "finops": prev_finops,
                 "status": "SKIPPED (Already Up-to-Date)",
                 "partitions": 0,
                 "source_modified": previous_state.get("source_modified"),
@@ -398,7 +443,7 @@ def process_entity(entity):
         now_utc = datetime.now(timezone.utc).isoformat()
         df_bronze = (
             df.withColumn("_ingested_at", F.lit(now_utc))
-            .withColumn("_source", F.lit("basedosdados_bigquery"))
+            .withColumn("_source", F.lit(SOURCE_DATA))
             .withColumn("ref_ano", F.lit(ref_ano))
             .withColumn("ref_mes", F.lit(ref_mes))
             .withColumn("ref_dia", F.lit(ref_dia))
@@ -429,10 +474,12 @@ def process_entity(entity):
         state = {
             "entity": entity,
             "table_id": table_id,
+            "source": SOURCE_DATA,
             "source_modified": source_modified,
             "bq_rows": num_rows,
             "source_num_bytes": num_bytes,
-            "size_mb": round(size_mb, 2),
+            "size_mb": size_mb,
+            "finops": finops,
             "status": "SUCCEEDED",
             "s3_prefix": (
                 f"s3://{S3_BUCKET}/bronze/{entity}/"
@@ -443,12 +490,18 @@ def process_entity(entity):
         _write_entity_state(entity, state)
 
         rows_str = f"{num_rows:,} linhas no BigQuery" if num_rows >= 0 else "concluída"
-        print(f"   [{entity.upper()}] Gravação Bronze concluída ({rows_str}).")
+        print(
+            f"   [{entity.upper()}] Gravação Bronze concluída ({rows_str} | Custo FinOps: US$ {finops['total_cost_usd']:.6f})."
+        )
         return {
             "entity": entity,
+            "table_id": table_id,
+            "source": SOURCE_DATA,
             "bq_rows": num_rows,
             "s3_rows": None,
-            "size_mb": round(size_mb, 2),
+            "size_mb": size_mb,
+            "cost_usd": finops["total_cost_usd"],
+            "finops": finops,
             "status": "SUCCEEDED",
             "partitions": df_writer.rdd.getNumPartitions(),
             "source_modified": source_modified,
@@ -466,6 +519,7 @@ def main():
     print("=" * 75)
     print(" Iniciando ingestão da Camada Bronze.")
     print(f"   Bucket de Destino: {BRONZE_BASE_PATH}")
+    print(f"   source: '{SOURCE_DATA}' (Lote)")
     print("=" * 75)
 
     started_at_utc = datetime.now(timezone.utc)
@@ -488,18 +542,44 @@ def main():
 
     # Ordena o resumo de acordo com a ordem oficial das ENTITIES
     summary_report.sort(key=lambda x: ENTITIES.index(x["entity"]))
-    print("\n" + "=" * 75)
-    print("Resumo da ingestão Bronze:")
+
+    total_bq_scan_cost_usd = round(
+        sum(
+            item.get("finops", {}).get("bq_scan_cost_usd", 0.0)
+            for item in summary_report
+        ),
+        6,
+    )
+    total_gcp_egress_cost_usd = round(
+        sum(
+            item.get("finops", {}).get("gcp_egress_cost_usd", 0.0)
+            for item in summary_report
+        ),
+        6,
+    )
+    total_finops_cost_usd = round(
+        sum(item.get("cost_usd", 0.0) for item in summary_report), 6
+    )
+
+    print("=" * 75)
+    print("RESUMO DA EXECUÇÃO BRONZE V2 & FINOPS MULTI-CLOUD")
+    print("=" * 75)
     for item in summary_report:
         ent = item["entity"]
         status = item["status"]
         count = item["bq_rows"]
+        cost = item.get("cost_usd", 0.0)
         rows_str = (
             f"({count:,} linhas nos metadados da origem)"
             if status == "SUCCEEDED"
             else "(sem gravação nesta execução)"
         )
-        print(f" - {ent.ljust(30)}: {status} {rows_str}")
+        print(
+            f" - {ent.ljust(30)}: Status={status.ljust(25)} | _source='{SOURCE_DATA}' | {rows_str} | Custo Est.=US$ {cost:.6f}"
+        )
+    print("-" * 75)
+    print(f" CUSTO TOTAL FINOPS BRONZE : US$ {total_finops_cost_usd:.6f}")
+    print(" STATUS GERAL DA PIPELINE  : SUCCEEDED")
     print("=" * 75)
     #  Gravação do Manifesto de Auditoria no S3
     manifest_key = f"{AUDIT_BASE_PATH}/ingestion_date={ingestion_date}/run_id={job_run_id}/manifest.json"
@@ -512,12 +592,21 @@ def main():
         "status": "SUCCEEDED",
         "is_full_batch": True,
         "total_entities": len(ENTITIES),
+        "source": SOURCE_DATA,
+        "finops_summary": {
+            "total_bq_scan_cost_usd": total_bq_scan_cost_usd,
+            "total_gcp_egress_cost_usd": total_gcp_egress_cost_usd,
+            "total_finops_bronze_cost_usd": total_finops_cost_usd,
+            "bq_scan_cost_usd_per_tb": FINOPS_GCP_BQ_SCAN_COST_USD_PER_TB,
+            "gcp_egress_cost_usd_per_gb": FINOPS_GCP_EGRESS_COST_USD_PER_GB,
+            "pricing_model": "GCP BigQuery On-Demand Scan + GCP Egress to AWS",
+        },
         "manifest_s3_uri": f"s3://{S3_BUCKET}/{manifest_key}",
         "tables_metrics": summary_report,
     }
 
     try:
-        s3_client.put_object(
+        S3_CLIENT.put_object(
             Bucket=S3_BUCKET,
             Key=manifest_key,
             Body=json.dumps(manifest_payload, indent=2, ensure_ascii=False).encode(

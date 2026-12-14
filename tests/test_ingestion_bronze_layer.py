@@ -130,6 +130,7 @@ def test_current_source_version_skips_bigquery_table_read(bronze_module, monkeyp
         bronze_module,
         "_read_entity_state",
         lambda entity: {
+            "table_id": bronze_module.ENTITY_TABLES["alunos"],
             "source_modified_at": source_modified,
             "source_modified": "2026-11-03T12:00:00Z",
             "bq_rows": 100,
@@ -147,6 +148,7 @@ def test_current_source_version_skips_bigquery_table_read(bronze_module, monkeyp
     result = bronze_module.process_entity("alunos")
 
     assert result["status"] == "SKIPPED (Already Up-to-Date)"
+    assert result["table_id"] == bronze_module.ENTITY_TABLES["alunos"]
     assert result["source_modified"] == "2026-11-03T12:00:00Z"
     read_table.assert_not_called()
 
@@ -180,7 +182,9 @@ def test_missing_marker_reads_table_once_and_records_current_version(
     result = bronze_module.process_entity("alunos")
 
     assert result["status"] == "SUCCEEDED"
-    read_table.assert_called_once_with(f"{bronze_module.DATASET_BQ}.alunos")
+    table_id = bronze_module.ENTITY_TABLES["alunos"]
+    read_table.assert_called_once_with(table_id)
+    assert result["table_id"] == table_id
     assert write_state.call_args.args[1]["source_modified"] == ("2026-11-03T12:00:00Z")
 
 
@@ -271,8 +275,48 @@ def test_changed_metadata_reloads_table_even_when_modified_time_matches(
     read_table.assert_called_once()
 
 
+def test_source_table_change_reloads_even_when_metadata_matches(
+    bronze_module, monkeypatch
+):
+    source_modified = datetime(2026, 11, 3, 12, tzinfo=timezone.utc)
+    bronze_module.bq_client.get_table.return_value = SimpleNamespace(
+        modified=source_modified,
+        num_rows=100,
+        num_bytes=1024,
+    )
+    monkeypatch.setattr(
+        bronze_module,
+        "_read_entity_state",
+        lambda entity: {
+            "table_id": "basedosdados.other_dataset.alunos",
+            "source_modified_at": source_modified,
+            "source_modified": "2026-11-03T12:00:00Z",
+            "bq_rows": 100,
+            "source_num_bytes": 1024,
+            "s3_prefix": (
+                "s3://test-bucket/bronze/alunos/" "ref_ano=2026/ref_mes=11/ref_dia=03/"
+            ),
+            "size_mb": 0.01,
+        },
+    )
+    monkeypatch.setattr(bronze_module, "_entity_state_has_data", lambda *_: True)
+    dataframe = MagicMock()
+    dataframe.columns = []
+    dataframe.rdd.getNumPartitions.return_value = 1
+    dataframe.withColumn.return_value = dataframe
+    dataframe.coalesce.return_value = dataframe
+    read_table = MagicMock(return_value=dataframe)
+    monkeypatch.setattr(bronze_module, "load_bigquery_table", read_table)
+    monkeypatch.setattr(bronze_module, "_write_entity_state", MagicMock())
+
+    result = bronze_module.process_entity("alunos")
+
+    assert result["status"] == "SUCCEEDED"
+    read_table.assert_called_once_with(bronze_module.ENTITY_TABLES["alunos"])
+
+
 def test_missing_source_state_is_treated_as_not_ingested(bronze_module):
-    bronze_module.s3_client.get_object.side_effect = ClientError(
+    bronze_module.S3_CLIENT.get_object.side_effect = ClientError(
         {"Error": {"Code": "NoSuchKey", "Message": "missing"}},
         "GetObject",
     )
@@ -281,7 +325,7 @@ def test_missing_source_state_is_treated_as_not_ingested(bronze_module):
 
 
 def test_source_state_access_failure_is_reported(bronze_module):
-    bronze_module.s3_client.get_object.side_effect = ClientError(
+    bronze_module.S3_CLIENT.get_object.side_effect = ClientError(
         {"Error": {"Code": "AccessDenied", "Message": "denied"}},
         "GetObject",
     )

@@ -3,7 +3,7 @@
 JOB AWS GLUE - CAMADA GOLD (src/scripts/aggregate_gold_layer.py)
 ===============================================================================
 Descrição: Consolidação dos indicadores educacionais (Metas vs. Resultados) por
-Município e UF, e geração da Feature Store para Machine Learning (uso futuro).
+Município, UF e Brasil, e geração da Feature Store para Machine Learning.
 ===============================================================================
 """
 
@@ -21,7 +21,11 @@ from gold_aggregation import (
     GOLD_TRANSFORM_VERSION,
     aggregate_indicators,
     aggregate_public_indicators,
-    build_feature_store,
+    attach_meta_indicators,
+    attach_municipal_meta_indicators,
+    attach_official_municipal_rates,
+    attach_official_uf_rates,
+    build_alunos_features,
     compare_to_official_target,
     should_skip_gold_processing,
 )
@@ -55,6 +59,8 @@ if not S3_BUCKET:
 
 # Definição dos caminhos no S3
 SILVER_PATH = f"s3://{S3_BUCKET}/silver/alunos_curado/"
+SILVER_MUNICIPALITY_DIM_PATH = f"s3://{S3_BUCKET}/silver/dim_municipio/"
+SILVER_UF_DIM_PATH = f"s3://{S3_BUCKET}/silver/dim_uf/"
 GOLD_PATH = f"s3://{S3_BUCKET}/gold/"
 AUDIT_PATH = f"s3://{S3_BUCKET}/auditoria/gold/"
 
@@ -87,15 +93,10 @@ silver_manifest = get_latest_silver_manifest(S3_BUCKET)
 silver_status = silver_manifest.get("status") if silver_manifest else None
 
 gold_paths = {
-    "indicadores_municipais": f"{GOLD_PATH}gold_indicadores_municipais/",
-    "indicadores_uf": f"{GOLD_PATH}gold_indicadores_uf/",
-    "indicadores_brasil": f"{GOLD_PATH}gold_indicadores_brasil/",
-    "metas_municipais": f"{GOLD_PATH}gold_desempenho_vs_metas/",
-    "metas_uf": f"{GOLD_PATH}gold_desempenho_vs_metas_uf/",
-    "metas_brasil": f"{GOLD_PATH}gold_desempenho_vs_metas_brasil/",
-    "features_municipais": f"{GOLD_PATH}gold_features_alfabetizacao/",
-    "features_uf": f"{GOLD_PATH}gold_features_alfabetizacao_uf/",
-    "features_brasil": f"{GOLD_PATH}gold_features_alfabetizacao_brasil/",
+    "desempenho_municipios": f"{GOLD_PATH}gold_desempenho_municipios/",
+    "desempenho_ufs": f"{GOLD_PATH}gold_desempenho_ufs/",
+    "desempenho_brasil": f"{GOLD_PATH}gold_desempenho_brasil/",
+    "alunos_features": f"{GOLD_PATH}gold_alunos_features/",
 }
 
 # Check de Short-Circuit para a Gold se a Silver deu SKIPPED e a Gold já existe
@@ -144,22 +145,120 @@ def _read_silver_dataset():
         ) from error
 
 
+def _read_silver_municipality_dimension():
+    print(
+        "  Lendo a dimensão municipal da Camada Silver em: "
+        f"{SILVER_MUNICIPALITY_DIM_PATH}"
+    )
+    try:
+        try:
+            return spark.read.format("delta").load(SILVER_MUNICIPALITY_DIM_PATH)
+        except Exception as delta_error:
+            try:
+                dataframe = spark.read.parquet(SILVER_MUNICIPALITY_DIM_PATH)
+                print(
+                    "  └─  Dimensão municipal lida como Parquet "
+                    f"(Delta indisponível: {delta_error})."
+                )
+                return dataframe
+            except Exception as parquet_error:
+                raise RuntimeError(
+                    "Falha ao carregar a dimensão municipal Silver em "
+                    f"{SILVER_MUNICIPALITY_DIM_PATH}; leitura Delta: {delta_error}; "
+                    f"leitura Parquet: {parquet_error}"
+                ) from parquet_error
+    except RuntimeError:
+        raise
+    except Exception as error:
+        raise RuntimeError(
+            "Falha ao carregar a dimensão municipal da Camada Silver."
+        ) from error
+
+
+def _read_silver_uf_dimension():
+    print("  Lendo a dimensão de UF da Camada Silver em: " f"{SILVER_UF_DIM_PATH}")
+    try:
+        try:
+            return spark.read.format("delta").load(SILVER_UF_DIM_PATH)
+        except Exception as delta_error:
+            try:
+                dataframe = spark.read.parquet(SILVER_UF_DIM_PATH)
+                print(
+                    "  └─  Dimensão de UF lida como Parquet "
+                    f"(Delta indisponível: {delta_error})."
+                )
+                return dataframe
+            except Exception as parquet_error:
+                raise RuntimeError(
+                    "Falha ao carregar a dimensão de UF Silver em "
+                    f"{SILVER_UF_DIM_PATH}; leitura Delta: {delta_error}; "
+                    f"leitura Parquet: {parquet_error}"
+                ) from parquet_error
+    except RuntimeError:
+        raise
+    except Exception as error:
+        raise RuntimeError(
+            "Falha ao carregar a dimensão de UF da Camada Silver."
+        ) from error
+
+
+def _read_silver_metas(level):
+    """Lê a tabela curada de metas da Silver para um determinado domínio."""
+    path = f"s3://{S3_BUCKET}/silver/metas_{level}/"
+    try:
+        try:
+            return spark.read.format("delta").load(path)
+        except Exception as delta_error:
+            try:
+                dataframe = spark.read.parquet(path)
+                print(
+                    f"  └─  Metas de {level} carregadas como Parquet "
+                    f"(Delta indisponível: {delta_error})."
+                )
+                return dataframe
+            except Exception as parquet_error:
+                raise RuntimeError(
+                    f"Falha ao carregar metas Silver de {level} em {path}; "
+                    f"leitura Delta: {delta_error}; leitura Parquet: {parquet_error}"
+                ) from parquet_error
+    except RuntimeError:
+        raise
+    except Exception as error:
+        raise RuntimeError(
+            f"Falha ao carregar metas Silver de {level} em {path}."
+        ) from error
+
+
+def _meta_join_metrics(dataframe):
+    counts = dataframe.agg(
+        F.count("*").alias("rows"),
+        F.sum(F.when(F.col("meta_ano_vigente").isNotNull(), 1).otherwise(0)).alias(
+            "matched_rows"
+        ),
+    ).first()
+    total_rows = counts["rows"]
+    matched_rows = counts["matched_rows"] or 0
+    return {
+        "rows": total_rows,
+        "matched_rows": matched_rows,
+        "unmatched_rows": total_rows - matched_rows,
+    }
+
+
 def _validate_indicators(df_indicadores_mun):
     print(" 3. Executando validação cruzada municipal com a taxa publicada...")
     cv_passed = True
     cv_diff = 0.0
     if check_cross_validation:
-        try:
-            avg_divergence, _ = check_cross_validation(
-                df_recalculated=df_indicadores_mun,
-                calculated_col="taxa_alfabetizacao_recalculada",
-                published_col="taxa_alfabetizacao_oficial_inep",
-                max_divergence_percent=2.0,
-            )
-            cv_diff = float(avg_divergence)
-            cv_passed = cv_diff <= 2.0
-        except Exception as cv_error:
-            print(f"  └─  Alerta na Validação Cruzada: {str(cv_error)}")
+        avg_divergence, _ = check_cross_validation(
+            df_recalculated=df_indicadores_mun,
+            calculated_col="taxa_alfabetizacao_recalculada",
+            published_col="taxa_alfabetizacao_oficial_inep",
+            max_divergence_percent=2.0,
+            raise_on_failure=True,
+        )
+        cv_diff = float(avg_divergence)
+        cv_passed = cv_diff <= 2.0
     return cv_passed, cv_diff
 
 
@@ -171,35 +270,33 @@ def _write_gold_datasets(datasets):
         print(f"  └─  {dataset_name} salvo em: {target_path}")
 
 
-def _register_gold_tables():
+def _register_gold_tables(replace_existing=False):
     print("\n Registrando tabelas Gold no Athena / Glue Data Catalog...")
+
     catalog_tables = [
-        ("gold_indicadores_municipais", "indicadores_municipais"),
-        ("gold_indicadores_uf", "indicadores_uf"),
-        ("gold_indicadores_brasil", "indicadores_brasil"),
-        ("gold_desempenho_vs_metas", "metas_municipais"),
-        ("gold_desempenho_vs_metas_uf", "metas_uf"),
-        ("gold_desempenho_vs_metas_brasil", "metas_brasil"),
-        ("gold_features_alfabetizacao", "features_municipais"),
-        ("gold_features_alfabetizacao_uf", "features_uf"),
-        ("gold_features_alfabetizacao_brasil", "features_brasil"),
+        ("gold_desempenho_municipios", "desempenho_municipios"),
+        ("gold_desempenho_ufs", "desempenho_ufs"),
+        ("gold_desempenho_brasil", "desempenho_brasil"),
+        ("gold_alunos_features", "alunos_features"),
     ]
 
     for table_name, dataset_name in catalog_tables:
         table_path = gold_paths[dataset_name]
+        qualified_table = f"`{GLUE_DATABASE_NAME}`.`{table_name}`"
         try:
+            if replace_existing:
+                spark.sql(f"DROP TABLE IF EXISTS {qualified_table}")
             spark.sql(
-                f"CREATE TABLE IF NOT EXISTS `{GLUE_DATABASE_NAME}`.`{table_name}` "
+                f"CREATE TABLE IF NOT EXISTS {qualified_table} "
                 f"USING PARQUET LOCATION '{table_path}'"
             )
             print(
                 f"  Tabela `{GLUE_DATABASE_NAME}`.`{table_name}` registrada no catálogo."
             )
         except Exception as catalog_error:
-            print(
-                f" Aviso ao registrar tabela '{table_name}' no Catalog: "
-                f"{catalog_error}"
-            )
+            raise RuntimeError(
+                f"Falha ao registrar a tabela Gold `{table_name}` no catálogo."
+            ) from catalog_error
 
 
 def _save_gold_manifest(manifest_content):
@@ -272,101 +369,189 @@ if should_skip_gold_processing(
 else:
     # 1. Leitura do Dataset Curado da Camada Silver
     df_silver, total_silver_rows = _read_silver_dataset()
+    df_municipality_dimension = _read_silver_municipality_dimension()
+    df_uf_dimension = _read_silver_uf_dimension()
 
-    # 2. Agregação ponderada em três níveis geográficos.
+    # 2. Agregação ponderada por chave analítica.
     print(" 2. Calculando indicadores ponderados municipais, estaduais e nacionais...")
     df_avaliados = df_silver.filter(
         F.col("proficiencia").isNotNull() & F.col("peso_aluno").isNotNull()
     ).withColumn("rede", F.col("rede").cast("string"))
 
+    # Regras de elegibilidade obrigatórias por granularidade de desempenho
+    df_avaliados_mun = df_avaliados.filter(
+        F.col("ano").isNotNull()
+        & F.col("id_municipio").isNotNull()
+        & (F.trim(F.col("id_municipio").cast("string")) != "")
+        & F.col("rede").isNotNull()
+        & (F.trim(F.col("rede").cast("string")) != "")
+    )
+    df_avaliados_uf = df_avaliados.filter(
+        F.col("ano").isNotNull()
+        & F.col("sigla_uf").isNotNull()
+        & (F.trim(F.col("sigla_uf").cast("string")) != "")
+        & F.col("rede").isNotNull()
+        & (F.trim(F.col("rede").cast("string")) != "")
+    )
+    df_avaliados_brasil = df_avaliados.filter(
+        F.col("ano").isNotNull()
+        & F.col("rede").isNotNull()
+        & (F.trim(F.col("rede").cast("string")) != "")
+    )
+
     df_indicadores_mun = aggregate_indicators(
-        df_avaliados,
-        ["id_municipio", "sigla_uf", "ano", "rede", "serie"],
+        attach_official_municipal_rates(df_avaliados_mun, df_municipality_dimension),
+        [
+            "id_municipio",
+            "sigla_uf",
+            "ano",
+            "rede",
+            "rede_descricao",
+            "serie",
+            "serie_descricao",
+        ],
         "taxa_alfabetizacao_municipio",
     )
     df_indicadores_uf = aggregate_indicators(
-        df_avaliados,
-        ["sigla_uf", "ano", "rede", "serie"],
+        attach_official_uf_rates(df_avaliados_uf, df_uf_dimension),
+        ["sigla_uf", "ano", "rede", "rede_descricao", "serie", "serie_descricao"],
         "taxa_alfabetizacao_uf",
     )
     df_indicadores_brasil = aggregate_indicators(
-        df_avaliados,
-        ["ano", "rede", "serie"],
+        df_avaliados_brasil,
+        ["ano", "rede", "rede_descricao", "serie", "serie_descricao"],
     )
     df_indicadores_uf_public = aggregate_public_indicators(
-        df_avaliados,
-        ["sigla_uf", "ano", "serie"],
+        df_avaliados_uf,
+        ["sigla_uf", "ano", "rede_descricao", "serie", "serie_descricao"],
+        uf_dimension=df_uf_dimension,
     )
     df_indicadores_brasil_public = aggregate_public_indicators(
-        df_avaliados,
-        ["ano", "serie"],
+        df_avaliados_brasil,
+        ["ano", "rede_descricao", "serie", "serie_descricao"],
     )
 
-    indicator_datasets = {
-        "indicadores_municipais": df_indicadores_mun,
-        "indicadores_uf": df_indicadores_uf,
-        "indicadores_brasil": df_indicadores_brasil,
-    }
-    indicator_counts = {
-        name: dataframe.count() for name, dataframe in indicator_datasets.items()
-    }
-    total_indicadores_rows = sum(indicator_counts.values())
-    print(
-        "  └─  Indicadores calculados: "
-        + ", ".join(f"{name}={count:,}" for name, count in indicator_counts.items())
-    )
-
-    # 3. Validação cruzada disponível apenas no nível municipal.
+    # 3. Validação cruzada bloqueante no nível municipal.
     cv_passed, cv_diff = _validate_indicators(df_indicadores_mun)
 
-    # 4. Compara somente redes compatíveis com o dicionário das metas.
-    print(" 4. Construindo comparativos contra a meta oficial de 80%...")
+    # 4. Leitura das tabelas de metas da Silver e comparação dinâmica por ano
+    print(" 4. Construindo comparativos contra as metas oficiais pactuadas por ano...")
+    df_metas_mun_silver = _read_silver_metas("municipio")
+    df_metas_uf_silver = _read_silver_metas("uf")
+    df_metas_br_silver = _read_silver_metas("brasil")
+    meta_input_counts = {
+        "municipio": df_metas_mun_silver.count(),
+        "uf": df_metas_uf_silver.count(),
+        "brasil": df_metas_br_silver.count(),
+    }
+    print(
+        "  └─  Metas Silver carregadas: "
+        + ", ".join(f"{level}={count:,}" for level, count in meta_input_counts.items())
+    )
 
-    df_desempenho_metas = compare_to_official_target(df_indicadores_mun, "3")
+    df_desempenho_metas = compare_to_official_target(
+        df_indicadores_mun, "3", df_metas_mun_silver, "id_municipio"
+    )
+    df_desempenho_municipios = attach_municipal_meta_indicators(
+        df_indicadores_mun,
+        df_desempenho_metas,
+    ).drop("rede", "serie")
+
     df_desempenho_metas_uf = compare_to_official_target(
-        df_indicadores_uf_public,
-        "5",
+        df_indicadores_uf_public, "5", df_metas_uf_silver, "sigla_uf"
     )
-    df_desempenho_metas_brasil = compare_to_official_target(
-        df_indicadores_brasil_public,
-        "5",
-    )
-    meta_datasets = {
-        "metas_municipais": df_desempenho_metas,
-        "metas_uf": df_desempenho_metas_uf,
-        "metas_brasil": df_desempenho_metas_brasil,
-    }
-    meta_counts = {name: dataframe.count() for name, dataframe in meta_datasets.items()}
-    total_metas_rows = sum(meta_counts.values())
-    print(
-        "  └─  Comparativos calculados: "
-        + ", ".join(f"{name}={count:,}" for name, count in meta_counts.items())
+    df_uf_all = df_indicadores_uf.unionByName(df_indicadores_uf_public)
+    df_desempenho_ufs = attach_meta_indicators(
+        df_uf_all,
+        df_desempenho_metas_uf,
+        ["sigla_uf", "ano", "rede", "serie"],
+    ).select(
+        "sigla_uf",
+        "ano",
+        "rede_descricao",
+        "serie_descricao",
+        "total_alunos_avaliados",
+        "soma_peso_amostral",
+        "soma_peso_alfabetizados",
+        "total_alunos_alfabetizados",
+        "media_proficiencia_simples",
+        "taxa_alfabetizacao_oficial_inep",
+        "taxa_alfabetizacao_recalculada",
+        "meta_alfabetizacao_ano",
+        "meta_alfabetizacao_2030",
+        "gap_meta_ano_pp",
+        "gap_meta_2030_pp",
+        "status_meta_ano",
+        "status_meta_2030",
     )
 
-    # 5. Feature Store com uma única variável-alvo baseada na meta oficial.
-    print(" 5. Construindo o conjunto de características...")
-    feature_datasets = {
-        "features_municipais": build_feature_store(df_desempenho_metas),
-        "features_uf": build_feature_store(df_desempenho_metas_uf),
-        "features_brasil": build_feature_store(df_desempenho_metas_brasil),
+    df_desempenho_metas_brasil = compare_to_official_target(
+        df_indicadores_brasil_public, "5", df_metas_br_silver, None
+    )
+    df_brasil_all = df_indicadores_brasil.unionByName(df_indicadores_brasil_public)
+    df_desempenho_brasil = attach_meta_indicators(
+        df_brasil_all,
+        df_desempenho_metas_brasil,
+        ["ano", "rede", "serie"],
+    ).select(
+        "ano",
+        "rede_descricao",
+        "serie_descricao",
+        "total_alunos_avaliados",
+        "soma_peso_amostral",
+        "soma_peso_alfabetizados",
+        "total_alunos_alfabetizados",
+        "media_proficiencia_simples",
+        "taxa_alfabetizacao_oficial_inep",
+        "taxa_alfabetizacao_recalculada",
+        "meta_alfabetizacao_ano",
+        "meta_alfabetizacao_2030",
+        "gap_meta_ano_pp",
+        "gap_meta_2030_pp",
+        "status_meta_ano",
+        "status_meta_2030",
+    )
+
+    meta_join_metrics = {
+        level: _meta_join_metrics(dataframe)
+        for level, dataframe in (
+            ("municipio", df_desempenho_metas),
+            ("uf", df_desempenho_metas_uf),
+            ("brasil", df_desempenho_metas_brasil),
+        )
     }
-    feature_counts = {
-        name: dataframe.count() for name, dataframe in feature_datasets.items()
-    }
-    total_features_rows = sum(feature_counts.values())
-    print(
-        "  └─  Features calculadas: "
-        + ", ".join(f"{name}={count:,}" for name, count in feature_counts.items())
+
+    # 5. Feature Store Gold em nível de aluno.
+    print(" 5. Construindo gold_alunos_features...")
+    df_avaliados_features = df_avaliados_mun.filter(
+        F.col("sigla_uf").isNotNull() & (F.trim(F.col("sigla_uf").cast("string")) != "")
+    )
+
+    df_alunos_features = build_alunos_features(
+        df_avaliados_features,
+        df_municipality_dimension,
+        df_uf_dimension,
     )
 
     # 6. Gravação dos datasets Gold no S3.
     gold_datasets = {
-        **indicator_datasets,
-        **meta_datasets,
-        **feature_datasets,
+        "desempenho_municipios": df_desempenho_municipios,
+        "desempenho_ufs": df_desempenho_ufs,
+        "desempenho_brasil": df_desempenho_brasil,
+        "alunos_features": df_alunos_features,
     }
+    dataset_counts = {
+        name: dataframe.count() for name, dataframe in gold_datasets.items()
+    }
+    print(
+        "  └─  Datasets Gold calculados: "
+        + ", ".join(f"{name}={count:,}" for name, count in dataset_counts.items())
+    )
+
     _write_gold_datasets(gold_datasets)
-    _register_gold_tables()
+    _register_gold_tables(
+        replace_existing=previous_transform_version != GOLD_TRANSFORM_VERSION
+    )
 
     # 7. Geração do Manifesto de Auditoria da Camada Gold no S3
     manifest_content = {
@@ -377,34 +562,18 @@ else:
         "gold_transform_version": GOLD_TRANSFORM_VERSION,
         "timestamp_utc": datetime.datetime.utcnow().isoformat(),
         "input_rows_silver": total_silver_rows,
-        "output_rows_indicadores": total_indicadores_rows,
-        "output_rows_indicadores_by_level": {
-            "municipio": indicator_counts["indicadores_municipais"],
-            "uf": indicator_counts["indicadores_uf"],
-            "brasil": indicator_counts["indicadores_brasil"],
-        },
-        "output_rows_metas": total_metas_rows,
-        "output_rows_metas_by_level": {
-            "municipio": meta_counts["metas_municipais"],
-            "uf": meta_counts["metas_uf"],
-            "brasil": meta_counts["metas_brasil"],
-        },
-        "output_rows_features": total_features_rows,
-        "output_rows_features_by_level": {
-            "municipio": feature_counts["features_municipais"],
-            "uf": feature_counts["features_uf"],
-            "brasil": feature_counts["features_brasil"],
-        },
+        "output_rows_by_dataset": dataset_counts,
+        "input_rows_metas_by_level": meta_input_counts,
+        "meta_matches_by_level": meta_join_metrics,
         "cross_validation_passed": cv_passed,
         "cross_validation_diff_percent": round(cv_diff, 4),
-        "target_meta_pactuada": "80.0%",
+        "target_meta_pactuada": "Dinamica por Ano (meta_alfabetizacao_YYYY)",
         "gold_s3_prefixes": {
             **gold_paths,
         },
     }
 
     _save_gold_manifest(manifest_content)
-
-print("=" * 75)
-print("Camada Gold concluída.")
-print("=" * 75)
+    print("=" * 75)
+    print("Camada Gold concluída.")
+    print("=" * 75)

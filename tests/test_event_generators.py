@@ -7,22 +7,22 @@ from generators.generate_metas_events import generate_single_meta_event
 def test_student_event_uses_official_network_codes():
     events = [generate_single_aluno_event() for _ in range(50)]
 
-    assert {event["rede"] for event in events} <= {"2", "3"}
+    assert {event["rede"] for event in events} <= {"2", "3", "4", "5"}
     assert all(event["serie"] == "2" for event in events)
 
 
 def test_meta_event_uses_official_network_by_domain():
     expected_networks = {
-        "municipio": "Municipal",
-        "uf": "Pública",
-        "brasil": "Pública",
+        "municipio": {"Municipal", "Privada"},
+        "uf": {"Pública", "Privada"},
+        "brasil": {"Pública", "Privada"},
     }
 
     for domain, expected_network in expected_networks.items():
         event = generate_single_meta_event(domain=domain, custom_id="test-id")
 
         assert event["domain"] == domain
-        assert event["rede"] == expected_network
+        assert event["rede"] in expected_network
         assert event["meta_alfabetizacao_2030"] == 80.0
         assert event["event_type"] == "META_UPDATE"
 
