@@ -185,12 +185,20 @@ def _build_events_summary(manifest_data: dict | None):
 
     latency = manifest_data.get("latency_metrics_seconds", {})
     domain_counts = manifest_data.get("metas_events_by_domain", {})
+    alunos_count = manifest_data.get(
+        "alunos_events_count",
+        manifest_data.get("alunos_events_valid_count", "N/A"),
+    )
+    metas_count = manifest_data.get(
+        "metas_events_count",
+        manifest_data.get("metas_events_valid_count", "N/A"),
+    )
     content = f"""| Métrica de Eventos | Valor |
 | :--- | :---: |
 | **Status** | `{manifest_data.get("status", "N/A")}` |
 | **Total processado** | **{manifest_data.get("total_events_processed", "N/A")}** |
-| **Eventos de alunos** | **{manifest_data.get("alunos_events_count", "N/A")}** |
-| **Eventos de metas** | **{manifest_data.get("metas_events_count", "N/A")}** |
+| **Eventos de alunos** | **{alunos_count}** |
+| **Eventos de metas** | **{metas_count}** |
 | **Metas por município / UF / Brasil** | **{domain_counts.get("municipio", "N/A")} / {domain_counts.get("uf", "N/A")} / {domain_counts.get("brasil", "N/A")}** |
 | **Latência média / mínima / máxima** | **{latency.get("avg_sec", "N/A")} / {latency.get("min_sec", "N/A")} / {latency.get("max_sec", "N/A")} s** |
 | **Engine** | {manifest_data.get("streaming_engine", "N/A")} |

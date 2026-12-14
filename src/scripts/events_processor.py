@@ -337,7 +337,18 @@ def _load_student_reference_data():
 
     build_geography_lookup, _, _ = _student_contract_helpers()
     municipality_geography = build_geography_lookup(municipality)
-    STUDENT_REFERENCE_CACHE = (dictionary, municipality_geography)
+    valid_rede_codes = [
+        row["chave"]
+        for row in dictionary.filter(
+            (F.col("id_tabela") == F.lit("alunos"))
+            & (F.col("nome_coluna") == F.lit("rede"))
+        )
+        .select(F.trim(F.col("chave").cast("string")).alias("chave"))
+        .filter(F.col("chave").isNotNull())
+        .distinct()
+        .collect()
+    ]
+    STUDENT_REFERENCE_CACHE = (dictionary, municipality_geography, valid_rede_codes)
     return STUDENT_REFERENCE_CACHE
 
 
@@ -352,6 +363,11 @@ def process_alunos_batch(df_batch, batch_id):
 
     print(
         f"\n  └─  Micro-lote {batch_id} (Alunos): {total_batch_raw:,} registros lidos da Landing Zone."
+    )
+
+    _, project_students, standardize_fields = _student_contract_helpers()
+    dictionary, municipality_geography, valid_rede_codes = (
+        _load_student_reference_data()
     )
 
     # -------------------------------------------------------------------------
@@ -373,7 +389,7 @@ def process_alunos_batch(df_batch, batch_id):
         | F.col("serie").isNull()
         | (F.trim(F.col("serie")) == "")
         | F.col("rede").isNull()
-        | (~F.col("rede").isin("0", "1", "2", "3", "4", "5", "6"))
+        | (~F.trim(F.col("rede").cast("string")).isin(valid_rede_codes))
         | F.col("alfabetizado").isNull()
         | (~F.col("alfabetizado").isin("0", "1"))
         | F.col("proficiencia").isNull()
@@ -402,7 +418,8 @@ def process_alunos_batch(df_batch, batch_id):
 
         df_quarantine.write.mode("append").parquet(alunos_quarantine_target)
         print(f"     └─ Eventos descartados isolados em: {alunos_quarantine_target}")
-        processed_alunos_quarantine_count += quarantine_count
+
+    processed_alunos_quarantine_count += quarantine_count
 
     if valid_count == 0:
         print(
@@ -481,8 +498,7 @@ def process_alunos_batch(df_batch, batch_id):
         .withColumn("ref_mes", F.month(F.col("_event_time_ts")))
         .withColumn("ref_dia", F.dayofmonth(F.col("_event_time_ts")))
     )
-    _, project_students, standardize_fields = _student_contract_helpers()
-    dictionary, municipality_geography = _load_student_reference_data()
+
     df_valid = standardize_fields(
         df_valid,
         dictionary,
@@ -622,9 +638,18 @@ def _quarantine_invalid_meta_events(df_invalid, domain):
 
 
 def _prepare_valid_meta_events(df_valid, business_keys):
-    """Aplica proveniência, deduplicação e timestamps aos eventos válidos."""
-    df_valid = df_valid.withColumn(
-        "_source", F.coalesce(F.col("_source"), F.lit("streaming_event"))
+    """Aplica proveniência, padronização de rede, deduplicação e timestamps aos eventos válidos."""
+    df_valid = (
+        df_valid.withColumn(
+            "_source", F.coalesce(F.col("_source"), F.lit("streaming_event"))
+        )
+        .withColumn("rede_descricao", F.col("rede"))
+        .withColumn(
+            "rede",
+            F.when(F.col("rede") == "Municipal", F.lit("3"))
+            .when(F.col("rede") == "Pública", F.lit("5"))
+            .otherwise(F.col("rede")),
+        )
     )
     event_window = Window.partitionBy(*business_keys).orderBy(
         F.col("event_time").desc(), F.col("event_id").desc()
@@ -808,149 +833,151 @@ if __name__ == "__main__":
         process_student_stream()
         process_meta_streams()
 
-    # -----------------------------------------------------------------------------
-    # 5. Manifesto de Auditoria e Relatório de Qualidade de Eventos
-    # -----------------------------------------------------------------------------
-    total_valid = processed_alunos_valid_count + processed_metas_valid_count
-    total_quarantine = (
-        processed_alunos_quarantine_count + processed_metas_quarantine_count
-    )
-    total_processed = total_valid + total_quarantine
+        # -----------------------------------------------------------------------------
+        # 5. Manifesto de Auditoria e Relatório de Qualidade de Eventos
+        # -----------------------------------------------------------------------------
+        total_valid = processed_alunos_valid_count + processed_metas_valid_count
+        total_quarantine = (
+            processed_alunos_quarantine_count + processed_metas_quarantine_count
+        )
+        total_processed = total_valid + total_quarantine
 
-    print("\n" + "=" * 75)
-    print(
-        f" PROCESSAMENTO DE EVENTOS DE ALUNOS: {processed_alunos_valid_count:,} válidos | {processed_alunos_quarantine_count:,} em quarentena."
-    )
-    print(
-        f" PROCESSAMENTO DE EVENTOS DE METAS : {processed_metas_valid_count:,} válidos | {processed_metas_quarantine_count:,} em quarentena."
-    )
-    print(
-        f"Concluído. Total lido: {total_processed:,} | Válidos salvos na Silver: {total_valid:,}."
-    )
-    print("=" * 75)
+        print("\n" + "=" * 75)
+        print(
+            f" PROCESSAMENTO DE EVENTOS DE ALUNOS: {processed_alunos_valid_count:,} válidos | {processed_alunos_quarantine_count:,} em quarentena."
+        )
+        print(
+            f" PROCESSAMENTO DE EVENTOS DE METAS : {processed_metas_valid_count:,} válidos | {processed_metas_quarantine_count:,} em quarentena."
+        )
+        print(
+            f"Concluído. Total lido: {total_processed:,} | Válidos salvos na Silver: {total_valid:,}."
+        )
+        print("=" * 75)
 
-    manifest_data = {
-        "job_name": job_name,
-        "run_id": run_id,
-        "ingestion_date": ingestion_date,
-        "status": "SUCCEEDED",
-        "total_events_processed": total_processed,
-        "valid_events_count": total_valid,
-        "quarantined_events_count": total_quarantine,
-        "alunos_events_valid_count": processed_alunos_valid_count,
-        "alunos_events_quarantine_count": processed_alunos_quarantine_count,
-        "metas_events_valid_count": processed_metas_valid_count,
-        "metas_events_quarantine_count": processed_metas_quarantine_count,
-        "metas_events_by_domain": processed_metas_by_domain,
-        "latency_metrics_seconds": latency_stats,
-        "quarantine_s3_prefix": QUARANTINE_PATH,
-        "streaming_engine": "Spark Structured Streaming (Trigger AvailableNow + DLQ Quarantine)",
-        "message": "Eventos streaming processados com resiliência via DLQ e integrados à Camada Silver.",
-    }
+        manifest_data = {
+            "job_name": job_name,
+            "run_id": run_id,
+            "ingestion_date": ingestion_date,
+            "status": "SUCCEEDED",
+            "total_events_processed": total_processed,
+            "valid_events_count": total_valid,
+            "quarantined_events_count": total_quarantine,
+            "alunos_events_valid_count": processed_alunos_valid_count,
+            "alunos_events_quarantine_count": processed_alunos_quarantine_count,
+            "metas_events_valid_count": processed_metas_valid_count,
+            "metas_events_quarantine_count": processed_metas_quarantine_count,
+            "metas_events_by_domain": processed_metas_by_domain,
+            "latency_metrics_seconds": latency_stats,
+            "quarantine_s3_prefix": QUARANTINE_PATH,
+            "streaming_engine": "Spark Structured Streaming (Trigger AvailableNow + DLQ Quarantine)",
+            "message": "Eventos streaming processados com resiliência via DLQ e integrados à Camada Silver.",
+        }
 
-    # Relatório formal de qualidade da esteira de eventos
-    quality_report_data = {
-        "run_id": run_id,
-        "layer": "events_streaming",
-        "status": "APPROVED",
-        "checks": [
-            {
-                "rule_id": "EVENTS-SCHEMA-CONTRACT-DLQ",
-                "scope": "streaming_events",
-                "status": "PASS",
-                "blocking": False,
-                "observed_valid": total_valid,
-                "observed_quarantine": total_quarantine,
-                "quarantine_ratio_percent": round(
-                    (
-                        (total_quarantine / float(total_processed) * 100.0)
-                        if total_processed > 0
-                        else 0.0
+        # Relatório formal de qualidade da esteira de eventos
+        quality_report_data = {
+            "run_id": run_id,
+            "layer": "events_streaming",
+            "status": "APPROVED",
+            "checks": [
+                {
+                    "rule_id": "EVENTS-SCHEMA-CONTRACT-DLQ",
+                    "scope": "streaming_events",
+                    "status": "PASS",
+                    "blocking": False,
+                    "observed_valid": total_valid,
+                    "observed_quarantine": total_quarantine,
+                    "quarantine_ratio_percent": round(
+                        (
+                            (total_quarantine / float(total_processed) * 100.0)
+                            if total_processed > 0
+                            else 0.0
+                        ),
+                        2,
                     ),
-                    2,
-                ),
-                "source": "events_raw_landing",
-                "timestamp_utc": datetime.datetime.now(
-                    datetime.timezone.utc
-                ).isoformat(),
-                "detail": f"{total_quarantine} eventos com inconsistência foram isolados na quarentena sem interromper o pipeline.",
-            }
-        ],
-    }
+                    "source": "events_raw_landing",
+                    "timestamp_utc": datetime.datetime.now(
+                        datetime.timezone.utc
+                    ).isoformat(),
+                    "detail": f"{total_quarantine} eventos com inconsistência foram isolados na quarentena sem interromper o pipeline.",
+                }
+            ],
+        }
 
-    if not LOCAL_MODE and HAS_BOTO3:
-        s3_client = boto3.client("s3")
-        manifest_key = f"auditoria/events/ingestion_date={ingestion_date}/run_id={run_id}/manifest.json"
-        s3_client.put_object(
-            Bucket=S3_BUCKET,
-            Key=manifest_key,
-            Body=json.dumps(manifest_data, indent=2),
-            ContentType="application/json",
-        )
-        print(
-            f" [Auditoria Eventos] Manifesto salvo no S3: s3://{S3_BUCKET}/{manifest_key}"
-        )
-
-        quality_key = f"auditoria/events/ingestion_date={ingestion_date}/run_id={run_id}/quality_report.json"
-        s3_client.put_object(
-            Bucket=S3_BUCKET,
-            Key=quality_key,
-            Body=json.dumps(quality_report_data, indent=2),
-            ContentType="application/json",
-        )
-        print(
-            f" [Auditoria Eventos] Relatório de Qualidade salvo no S3: s3://{S3_BUCKET}/{quality_key}"
-        )
-
-        # A atualização na Silver deve invalidar o short-circuit da Gold
-        if total_valid > 0:
-            silver_manifest_data = {
-                "job_name": job_name,
-                "run_id": run_id,
-                "ingestion_date": ingestion_date,
-                "status": "SUCCEEDED",
-                "total_events_processed": total_valid,
-                "silver_dim_municipio_s3_prefix": f"{SILVER_PATH}dim_municipio/",
-                "message": "Atualização incremental via Streaming Events integrada à Camada Silver.",
-            }
-            silver_manifest_key = f"auditoria/silver/ingestion_date={ingestion_date}/run_id={run_id}/manifest.json"
+        if not LOCAL_MODE and HAS_BOTO3:
+            s3_client = boto3.client("s3")
+            manifest_key = f"auditoria/events/ingestion_date={ingestion_date}/run_id={run_id}/manifest.json"
             s3_client.put_object(
                 Bucket=S3_BUCKET,
-                Key=silver_manifest_key,
-                Body=json.dumps(silver_manifest_data, indent=2),
+                Key=manifest_key,
+                Body=json.dumps(manifest_data, indent=2),
                 ContentType="application/json",
             )
             print(
-                f" [Governança Silver] Manifesto de atualização ativado para a Camada Gold: s3://{S3_BUCKET}/{silver_manifest_key}"
+                f" [Auditoria Eventos] Manifesto salvo no S3: s3://{S3_BUCKET}/{manifest_key}"
             )
-    else:
-        os.makedirs(AUDIT_PATH, exist_ok=True)
-        with open(os.path.join(AUDIT_PATH, f"manifest_{run_id}.json"), "w") as f:
-            json.dump(manifest_data, f, indent=2)
-        with open(os.path.join(AUDIT_PATH, f"quality_report_{run_id}.json"), "w") as f:
-            json.dump(quality_report_data, f, indent=2)
-        print(
-            f" [Auditoria Eventos] Manifesto e Relatório de Qualidade salvos localmente em: {AUDIT_PATH}"
-        )
 
-        if total_valid > 0:
-            silver_audit_dir = "data/auditoria/silver/"
-            os.makedirs(silver_audit_dir, exist_ok=True)
-            silver_manifest_data = {
-                "job_name": job_name,
-                "run_id": run_id,
-                "ingestion_date": ingestion_date,
-                "status": "SUCCEEDED",
-                "total_events_processed": total_valid,
-                "silver_dim_municipio_s3_prefix": os.path.join(
-                    SILVER_PATH, "dim_municipio"
-                ),
-                "message": "Atualização incremental via Streaming Events.",
-            }
-            with open(
-                os.path.join(silver_audit_dir, f"manifest_{run_id}.json"), "w"
-            ) as f:
-                json.dump(silver_manifest_data, f, indent=2)
-            print(
-                f" [Governança Silver] Manifesto de atualização salvo localmente em: {silver_audit_dir}"
+            quality_key = f"auditoria/events/ingestion_date={ingestion_date}/run_id={run_id}/quality_report.json"
+            s3_client.put_object(
+                Bucket=S3_BUCKET,
+                Key=quality_key,
+                Body=json.dumps(quality_report_data, indent=2),
+                ContentType="application/json",
             )
+            print(
+                f" [Auditoria Eventos] Relatório de Qualidade salvo no S3: s3://{S3_BUCKET}/{quality_key}"
+            )
+
+            # A atualização na Silver deve invalidar o short-circuit da Gold
+            if total_valid > 0:
+                silver_manifest_data = {
+                    "job_name": job_name,
+                    "run_id": run_id,
+                    "ingestion_date": ingestion_date,
+                    "status": "SUCCEEDED",
+                    "total_events_processed": total_valid,
+                    "silver_dim_municipio_s3_prefix": f"{SILVER_PATH}dim_municipio/",
+                    "message": "Atualização incremental via Streaming Events integrada à Camada Silver.",
+                }
+                silver_manifest_key = f"auditoria/silver/ingestion_date={ingestion_date}/run_id={run_id}/manifest.json"
+                s3_client.put_object(
+                    Bucket=S3_BUCKET,
+                    Key=silver_manifest_key,
+                    Body=json.dumps(silver_manifest_data, indent=2),
+                    ContentType="application/json",
+                )
+                print(
+                    f" [Governança Silver] Manifesto de atualização ativado para a Camada Gold: s3://{S3_BUCKET}/{silver_manifest_key}"
+                )
+        else:
+            os.makedirs(AUDIT_PATH, exist_ok=True)
+            with open(os.path.join(AUDIT_PATH, f"manifest_{run_id}.json"), "w") as f:
+                json.dump(manifest_data, f, indent=2)
+            with open(
+                os.path.join(AUDIT_PATH, f"quality_report_{run_id}.json"), "w"
+            ) as f:
+                json.dump(quality_report_data, f, indent=2)
+            print(
+                f" [Auditoria Eventos] Manifesto e Relatório de Qualidade salvos localmente em: {AUDIT_PATH}"
+            )
+
+            if total_valid > 0:
+                silver_audit_dir = "data/auditoria/silver/"
+                os.makedirs(silver_audit_dir, exist_ok=True)
+                silver_manifest_data = {
+                    "job_name": job_name,
+                    "run_id": run_id,
+                    "ingestion_date": ingestion_date,
+                    "status": "SUCCEEDED",
+                    "total_events_processed": total_valid,
+                    "silver_dim_municipio_s3_prefix": os.path.join(
+                        SILVER_PATH, "dim_municipio"
+                    ),
+                    "message": "Atualização incremental via Streaming Events.",
+                }
+                with open(
+                    os.path.join(silver_audit_dir, f"manifest_{run_id}.json"), "w"
+                ) as f:
+                    json.dump(silver_manifest_data, f, indent=2)
+                print(
+                    f" [Governança Silver] Manifesto de atualização salvo localmente em: {silver_audit_dir}"
+                )
