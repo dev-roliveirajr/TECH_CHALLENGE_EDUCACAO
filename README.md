@@ -293,9 +293,9 @@ As medições abaixo consolidam os custos reais medidos na execução completa d
 | Glue `03_gold_aggregation` — ciclo batch | DPU-h | 0,1639 DPU-h (295 s) | US$ 0,44/DPU-h | **US$ 0,072111** | US$ 2,16 |
 | Glue `04_events_processor` | DPU-h | 0,1133 DPU-h (204 s) | US$ 0,44/DPU-h | **US$ 0,049867** | US$ 1,50 |
 | Glue `03_gold_aggregation` — após eventos | DPU-h | 0,1611 DPU-h (290 s) | US$ 0,44/DPU-h | **US$ 0,070889** | US$ 2,13 |
-| **Amazon S3 (Armazenamento Bronze/Silver/Gold/Auditoria)** | GB-mês | `<X,XX>` GB ocupados no bucket | US$ 0,023 / GB-mês | — *(custo contínuo)* | **`US$ <X,XX * 0,023>` / mês** |
+| **Amazon S3 (Armazenamento Bronze/Silver/Gold/Auditoria)** | GB-mês | `0,3805` GB ocupados no bucket | US$ 0,023 / GB-mês | — *(custo contínuo)* | **US$ 0,0088 / mês** |
 | **CUSTO TOTAL DE EXECUÇÃO DO JOB (CAMADA BRONZE FULL)** | — | **0,0756 DPU-h + 409,46 MB BQ/Egress** | — | **US$ 0,083669 / ciclo** | **US$ 2,51 / mês** |
-| **CUSTO TOTAL DE EXECUÇÃO DO PIPELINE COMPLETO (CICLO)** | — | **0,7217 DPU-h + 409,46 MB BQ/Egress** | — | **US$ 0,367958 / ciclo** | **US$ 11,04 / mês + S3** |
+| **CUSTO TOTAL DE EXECUÇÃO DO PIPELINE COMPLETO (CICLO)** | — | **0,7217 DPU-h + 409,46 MB BQ/Egress** | — | **US$ 0,367958 / ciclo** | **US$ 11,05 / mês** *(US$ 11,04 execuções + US$ 0,0088 S3)* |
 
 ## Aplicação em IA e prevenção de target leakage
 

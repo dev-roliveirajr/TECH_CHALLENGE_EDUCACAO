@@ -878,8 +878,9 @@ else:
                 ascending=False,
             )
 
-            # 2. Remove metadados exclusivos da Bronze após a deduplicação
-            df_clean = _drop_bronze_metadata(df_dedup)
+            # 2. Remove metadados exclusivos da Bronze após a deduplicação e adiciona _source_date_ref
+            df_clean = add_source_update_date(df_dedup)
+            df_clean = _drop_bronze_metadata(df_clean)
             df_clean = standardize_dictionary_fields(
                 df_clean,
                 dictionary,

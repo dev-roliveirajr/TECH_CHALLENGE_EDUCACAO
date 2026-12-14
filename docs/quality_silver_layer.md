@@ -37,7 +37,9 @@ As chaves usadas para identificar duplicidades são:
 O job realiza as seguintes transformações e padronizações:
 
 1. **Atributos Territoriais:** `sigla_uf` e os nomes territoriais são obtidos do cadastro de diretórios, enriquecido por `id_municipio`.
+
 2. **Preservação de Linhagem (`_source`):** A coluna de rastreabilidade nativa `_source` (`basededados_bigquery` para lote oficial vs. `streaming_event` para streaming) é estritamente mantida no dataset curado de alunos, garantindo a filtragem e segregação segura de fontes.
+
 3. **Dimensão Municipal (`silver_dim_municipio`):** Padroniza `rede_descricao` e `serie_descricao` via dicionário e faz um `LEFT JOIN` entre `municipio` e `diretorios_brasil_municipio` por `id_municipio`. A dimensão de diretórios precisa ter no máximo uma linha por código municipal; duplicidades bloqueiam o job para impedir multiplicação de linhas. A coluna `amazonia_legal` é convertida para `boolean` (`1` → `true`, `0` → `false`, preservando nulos) e a data de referência é gravada em `_source_date_ref`. O resultado enriquecido é publicado em `silver/dim_municipio/`.
 
 | Campo enriquecido / padronizado | Campo de origem | Tipo |
@@ -55,15 +57,20 @@ O job realiza as seguintes transformações e padronizações:
 | `_source_date_ref` | `ref_ano`, `ref_mes`, `ref_dia` | date |
 
 4. **Dimensão Estadual (`silver_dim_uf`):** Padroniza `rede_descricao` (com alias `"Pública"` → `"5"`) e `serie_descricao` via dicionário, enriquece `nome_uf` e `nome_regiao` a partir de `diretorios_brasil_municipio` e publica o resultado em `silver/dim_uf/` com `_ingested_at`, `_source`, `_source_date_ref` e `_processed_silver_at`.
+
 5. **Alunos Curados (`silver_alunos_curado`):** Faz `LEFT JOIN` dos alunos com o lookup geográfico da dimensão municipal por `id_municipio`, acrescentando `sigla_uf` e `nome_municipio`. A saída mantém somente as colunas do contrato documentado abaixo; indicadores municipais/estaduais e metas ficam nas respectivas tabelas Silver, não são replicados em cada aluno.
+
 6. **Padronização pelo Dicionário:** Usa `dicionario` para preservar a chave numérica e acrescentar a descrição nominal em `rede_descricao`, `serie_descricao`, `presenca_descricao`, `preenchimento_caderno_descricao` e `alfabetizado_descricao`. Valores não nulos sem correspondência ou mapeamentos ambíguos interrompem a execução.
-7. **Preservação de Metas Brutas:** Mantém intactas as colunas anuais (`meta_alfabetizacao_2024` a `2030`) nas tabelas Silver de metas. A comparação dinâmica ano a ano e o cálculo do estado `"Sem Meta Cadastrada"` ficam na Camada Gold. Valores nulos de proficiência e peso do aluno (esperados para alunos ausentes) são preservados.
+
+7. **Preservação de Metas Brutas:** Mantém intactas as colunas anuais (`meta_alfabetizacao_2024` a `2030`) nas tabelas Silver de metas, acrescentando `_source_date_ref` (derivada de `ref_ano`, `ref_mes` e `ref_dia`), `_source` e `_processed_silver_at`. A comparação dinâmica ano a ano e o cálculo do estado `"Sem Meta Cadastrada"` ficam na Camada Gold. Valores nulos de proficiência e peso do aluno (esperados para alunos ausentes) são preservados.
+
 8. **Quality Gates (Travas Bloqueantes em `quality_report.json`):** O relatório de qualidade é persistido em `auditoria/silver/ingestion_date=<data>/run_id=<execução>/quality_report.json` antes de qualquer gravação Silver. Se qualquer regra bloqueante falhar (`status == "FAIL"`), a publicação é interrompida com `ValueError`:
-   * `SILVER-MUNICIPALITY-MATCH-RATIO`: proporção de alunos com correspondência na dimensão municipal (limiar `JOIN_MATCH_THRESHOLD`, padrão `95.0%`).
-   * `SILVER-JOIN-CARDINALITY`: garante que os joins dimensionais não multipliquem linhas de alunos.
-   * `SILVER-STUDENTS-UNIQUENESS`: valida zero duplicidades na chave de upsert `(id_aluno, ano)`.
-   * `SILVER-STUDENTS-NULL-THRESHOLD`: valida `0.0%` de nulos nas colunas estruturais (`id_aluno`, `ano`, `serie`, `alfabetizado`) e até `1.0%` em `id_municipio` e `rede`.
-   * `SILVER-OFFICIAL-TARGET-CONTRACT`: garante o contrato e o mapeamento de dicionário das tabelas de metas oficiais.
+
+* `SILVER-MUNICIPALITY-MATCH-RATIO`: proporção de alunos com correspondência na dimensão municipal (limiar `JOIN_MATCH_THRESHOLD`, padrão `95.0%`).
+* `SILVER-JOIN-CARDINALITY`: garante que os joins dimensionais não multipliquem linhas de alunos.
+* `SILVER-STUDENTS-UNIQUENESS`: valida zero duplicidades na chave de upsert `(id_aluno, ano)`.
+* `SILVER-STUDENTS-NULL-THRESHOLD`: valida `0.0%` de nulos nas colunas estruturais (`id_aluno`, `ano`, `serie`, `alfabetizado`) e até `1.0%` em `id_municipio` e `rede`.
+* `SILVER-OFFICIAL-TARGET-CONTRACT`: garante o contrato e o mapeamento de dicionário das tabelas de metas oficiais.
 
 ## Saídas e execução sem alterações
 
@@ -95,7 +102,7 @@ O conjunto curado é gravado em `s3://<bucket>/silver/alunos_curado/`, no format
 | `_ingested_at` | timestamp |
 | `_processed_silver_at` | timestamp |
 
-`_source_date_ref` é montada a partir de `ref_ano`, `ref_mes` e `ref_dia` no fato de alunos e nas dimensões municipal e estadual.
+`_source_date_ref` é montada a partir de `ref_ano`, `ref_mes` e `ref_dia` no fato de alunos, nas dimensões municipal e estadual e nas três tabelas de metas oficiais (`silver_metas_municipio`, `silver_metas_uf` e `silver_metas_brasil`).
 
 Se o esquema Delta existente divergir do contrato, o job o regrava com o snapshot oficial da Bronze e substitui os registros que estavam no destino; quando o esquema já estiver alinhado, atualiza os alunos por `id_aluno` e `ano`. O processador de eventos também projeta os registros para esse mesmo contrato.
 
@@ -130,6 +137,6 @@ FROM duplicate_stats
 CROSS JOIN null_stats;
 ```
 
-Quando todas as entidades Bronze estão como `SKIPPED (Already Up-to-Date)`, o destino Delta existe e `SILVER_TRANSFORM_VERSION` (`2026-12-dimensional-student-contract-v5`) não mudou, o job mantém a Silver sem ler as tabelas e grava um manifesto com status `SKIPPED (Already Up-to-Date)`. Nos demais casos, grava o manifesto de sucesso em `auditoria/silver/ingestion_date=<data>/run_id=<execução>/manifest.json`.
+Quando todas as entidades Bronze estão como `SKIPPED (Already Up-to-Date)`, o destino Delta existe e `SILVER_TRANSFORM_VERSION` (`2026-12-dimensional-student-contract-v6`) não mudou, o job mantém a Silver sem ler as tabelas e grava um manifesto com status `SKIPPED (Already Up-to-Date)`. Nos demais casos, grava o manifesto de sucesso em `auditoria/silver/ingestion_date=<data>/run_id=<execução>/manifest.json`.
 
 Falhas ao registrar a tabela no catálogo ou gravar o manifesto são propagadas como falhas do job. Os módulos `src/common/manifest_lib.py` e `src/common/quality_lib.py` são distribuídos ao Glue junto aos demais arquivos Python usados pelo job.

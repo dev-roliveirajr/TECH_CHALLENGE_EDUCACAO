@@ -661,6 +661,7 @@ def _prepare_valid_meta_events(df_valid, business_keys):
         .withColumn(
             "_ingested_at", F.coalesce(F.col("_ingested_at"), F.col("event_time"))
         )
+        .withColumn("_source_date_ref", F.to_date(F.to_timestamp(F.col("event_time"))))
         .withColumn("_processed_silver_at", F.current_timestamp())
     )
 

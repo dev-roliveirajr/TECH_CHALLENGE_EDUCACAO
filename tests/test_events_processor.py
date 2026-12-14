@@ -1,5 +1,6 @@
 """Testes unitários e de integração do processador de eventos streaming."""
 
+import datetime
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
@@ -275,6 +276,10 @@ def test_prepare_valid_meta_events_deduplicates_and_standardizes_rede(
         assert rows["e3"]["rede"] == "5"
         assert rows["e3"]["rede_descricao"] == "Pública"
 
+    if "_source_date_ref" in prepared.columns:
+        assert rows["e2"]["_source_date_ref"] == datetime.date(2026, 12, 14)
+        assert rows["e3"]["_source_date_ref"] == datetime.date(2026, 12, 14)
+
 
 def test_quarantine_invalid_meta_events_and_process_metas_batch(
     spark_session, tmp_path, monkeypatch
@@ -367,3 +372,5 @@ def test_quarantine_invalid_meta_events_and_process_metas_batch(
     if "rede_descricao" in silver_df.columns:
         assert silver_row["rede"] == "3"
         assert silver_row["rede_descricao"] == "Municipal"
+    if "_source_date_ref" in silver_df.columns:
+        assert silver_row["_source_date_ref"] == datetime.date(2026, 12, 14)
