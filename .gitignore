@@ -227,5 +227,5 @@ __marimo__/
 gcp_key.json
 
 # Data Features
-/data/*
-!/data/data_features_readme.md
+#/data/*
+#!/data/data_features_readme.md

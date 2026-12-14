@@ -4,11 +4,11 @@ JOB AWS GLUE - CAMADA BRONZE (src/scripts/ingestion_bronze_layer.py)
 ===============================================================================
 Descrição: Ingestão das tabelas do BigQuery para o Amazon S3 na Camada Bronze.
 Operações:
-  - Credenciais GCP via AWS Secrets Manager.
-  - Verificação de versão por metadados do BigQuery e estado registrado no S3.
-  - Métricas FinOps Multi-Cloud dinâmicas (Varredura BQ + Egress GCP -> AWS).
-  - Rotulagem com _source='basededados_bigquery'.
-  - Particionamento de saída baseado em metadados de tamanho e configuração Spark.
+- Credenciais GCP via AWS Secrets Manager.
+- Verificação de versão por metadados do BigQuery e estado registrado no S3.
+- Métricas FinOps Multi-Cloud dinâmicas (Varredura BQ + Egress GCP -> AWS).
+- Rotulagem com _source='basededados_bigquery'.
+- Particionamento de saída baseado em metadados de tamanho e configuração Spark.
 ===============================================================================
 """
 
@@ -543,6 +543,20 @@ def main():
     # Ordena o resumo de acordo com a ordem oficial das ENTITIES
     summary_report.sort(key=lambda x: ENTITIES.index(x["entity"]))
 
+    total_bq_scan_cost_usd = round(
+        sum(
+            item.get("finops", {}).get("bq_scan_cost_usd", 0.0)
+            for item in summary_report
+        ),
+        6,
+    )
+    total_gcp_egress_cost_usd = round(
+        sum(
+            item.get("finops", {}).get("gcp_egress_cost_usd", 0.0)
+            for item in summary_report
+        ),
+        6,
+    )
     total_finops_cost_usd = round(
         sum(item.get("cost_usd", 0.0) for item in summary_report), 6
     )
@@ -580,6 +594,8 @@ def main():
         "total_entities": len(ENTITIES),
         "source": SOURCE_DATA,
         "finops_summary": {
+            "total_bq_scan_cost_usd": total_bq_scan_cost_usd,
+            "total_gcp_egress_cost_usd": total_gcp_egress_cost_usd,
             "total_finops_bronze_cost_usd": total_finops_cost_usd,
             "bq_scan_cost_usd_per_tb": FINOPS_GCP_BQ_SCAN_COST_USD_PER_TB,
             "gcp_egress_cost_usd_per_gb": FINOPS_GCP_EGRESS_COST_USD_PER_GB,

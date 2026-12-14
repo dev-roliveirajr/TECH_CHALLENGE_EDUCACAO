@@ -421,7 +421,7 @@ def _build_silver_summary(manifest_data: dict):
     goal_status = (
         "Não reexecutado (conjunto existente mantido)"
         if skipped
-        else "Tripla categorização"
+        else "Metas padronizadas (comparação na Gold)"
     )
     content = f"""| Métrica de Curadoria / Qualidade | Valor Registrado | Observação de Engenharia |
 | :--- | :---: | :--- |
@@ -430,7 +430,7 @@ def _build_silver_summary(manifest_data: dict):
 | **Taxa de correspondência do JOIN** | **{match_ratio_text}** | Percentual de registros correspondentes |
 | **Resultado da verificação do JOIN** | **{qg_status}** | Limite configurado em `check_join_ratio`; não reexecutada quando a camada foi ignorada |
 | **Tratamento de NULOs** | **{null_handling}** | Valores existentes são mantidos quando o job é ignorado |
-| **Status das Metas** | **{goal_status}** | 'Atingiu', 'Não Atingiu' ou 'Sem Meta Cadastrada' |
+| **Metas Oficiais (`silver_metas_*`)** | **{goal_status}** | Tabelas de metas padronizadas para comparação na Gold (4 estados: 'Atingiu a Meta', 'Não Atingiu a Meta', 'Sem Meta Cadastrada' ou 'Sem Resultado Calculado') |
 | **Destino S3** | `{silver_uri}` | Formato Delta Lake, sem partição por data configurada pelo job |
 """
     return title, content
