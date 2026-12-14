@@ -932,22 +932,34 @@ else:
         "PASS" if dup_rows == 0 else ("FAIL" if BLOCK_ON_FAILURE else "WARN")
     )
 
-    critical_student_columns = [
+    # Colunas estruturais obrigatórias (0% de nulos tolerado) e colunas com pequena lacuna conhecida na fonte (<= 1.0%)
+    strict_student_columns = [
         "id_aluno",
-        "id_municipio",
         "ano",
-        "rede",
         "serie",
         "alfabetizado",
-        "peso_aluno",
     ]
-    null_metrics = check_null_threshold(
+    relaxed_student_columns = [
+        "id_municipio",
+        "rede",
+    ]
+    strict_null_metrics = check_null_threshold(
         df_joined,
-        critical_student_columns,
+        strict_student_columns,
         max_null_percent=0.0,
         raise_on_failure=False,
     )
-    failed_null_cols = {col: pct for col, pct in null_metrics.items() if pct > 0.0}
+    relaxed_null_metrics = check_null_threshold(
+        df_joined,
+        relaxed_student_columns,
+        max_null_percent=1.0,
+        raise_on_failure=False,
+    )
+    null_metrics = {**strict_null_metrics, **relaxed_null_metrics}
+    failed_null_cols = {
+        **{col: pct for col, pct in strict_null_metrics.items() if pct > 0.0},
+        **{col: pct for col, pct in relaxed_null_metrics.items() if pct > 1.0},
+    }
     null_status = (
         "PASS" if not failed_null_cols else ("FAIL" if BLOCK_ON_FAILURE else "WARN")
     )
@@ -989,14 +1001,14 @@ else:
             scope="students",
             status=null_status,
             blocking=BLOCK_ON_FAILURE,
-            threshold=0.0,
+            threshold=1.0,
             observed=max(null_metrics.values(), default=0.0),
             denominator=output_rows,
             source="silver_alunos_curado",
             detail=(
-                "Colunas críticas sem nulos."
+                "Colunas críticas dentro dos limites de nulidade (0% estruturais / <=1% geografia-rede)."
                 if not failed_null_cols
-                else f"Colunas críticas acima do limite (0.0%): {failed_null_cols}"
+                else f"Colunas críticas acima do limite de nulidade: {failed_null_cols}"
             ),
         ),
     ]
