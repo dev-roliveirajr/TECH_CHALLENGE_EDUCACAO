@@ -128,7 +128,9 @@ def fetch_job_metrics():
         f" Armazenamento S3 ({FULL_BUCKET_NAME}): {storage_gb:.4f} GB "
         f"(~${storage_monthly_usd:.4f} USD/mês)"
     )
-    print(f"\n CUSTO TOTAL ESTIMADO DA PIPELINE (CICLO): ${total_cycle_cost_usd:.6f} USD")
+    print(
+        f"\n CUSTO TOTAL ESTIMADO DA PIPELINE (CICLO): ${total_cycle_cost_usd:.6f} USD"
+    )
     print("=" * 60)
 
 

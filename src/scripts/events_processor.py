@@ -190,99 +190,105 @@ def check_events_path_exists(path):
     return check_s3_events_exist(S3_BUCKET, prefix)
 
 
-# 3. Pré-checagem de Eventos (verificação prévia de dados)
-events_exist = False
-if LOCAL_MODE:
-    events_exist = check_local_events_exist(EVENTS_LANDING_BASE)
-else:
-    prefix_check = "bronze/events_raw_landing/"
-    events_exist = check_s3_events_exist(S3_BUCKET, prefix_check)
-
-if not events_exist:
-    print("\n" + "=" * 75)
-    print(
-        " [SEM DADOS NOVOS] Nenhum novo evento localizado no Landing Zone (Status SKIPPED)."
-    )
-    print("Processamento de eventos ignorado: não há arquivos novos na landing zone.")
-    print("=" * 75)
-
-    # Grava manifesto de auditoria SKIPPED
-    manifest_data = {
-        "job_name": job_name,
-        "run_id": run_id,
-        "ingestion_date": ingestion_date,
-        "status": "SKIPPED (No New Events)",
-        "processed_events_count": 0,
-        "message": "Nenhum arquivo NDJSON localizado no buffer de landing zone.",
-    }
-
-    if not LOCAL_MODE and HAS_BOTO3:
-        s3_client = boto3.client("s3")
-        manifest_key = f"auditoria/events/ingestion_date={ingestion_date}/run_id={run_id}/manifest.json"
-        s3_client.put_object(
-            Bucket=S3_BUCKET,
-            Key=manifest_key,
-            Body=json.dumps(manifest_data, indent=2),
-            ContentType="application/json",
-        )
-        print(
-            f" [Auditoria Eventos] Manifesto SKIPPED salvo no S3: s3://{S3_BUCKET}/{manifest_key}"
-        )
-    else:
-        os.makedirs(AUDIT_PATH, exist_ok=True)
-        with open(os.path.join(AUDIT_PATH, f"manifest_{run_id}.json"), "w") as f:
-            json.dump(manifest_data, f, indent=2)
-        print(f" [Auditoria Eventos] Manifesto salvo localmente em: {AUDIT_PATH}")
-
-    sys.exit(0)
-
-# 1. Inicializa Spark somente quando há arquivos para processar.
-if HAS_GLUE:
-    sc = SparkContext()
-    glueContext = GlueContext(sc)
-    spark = glueContext.spark_session
-elif HAS_PYSPARK:
-    spark = (
-        SparkSession.builder.appName("04_events_processor")
-        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
-        .config(
-            "spark.sql.catalog.spark_catalog",
-            "org.apache.spark.sql.delta.catalog.DeltaCatalog",
-        )
-        .config("spark.sql.streaming.schemaInference", "true")
-        .getOrCreate()
-    )
-else:
-    spark = None
-
-if spark:
-    spark.conf.set("spark.sql.session.timeZone", "UTC")
-    spark.conf.set("spark.sql.streaming.schemaInference", "true")
-else:
-    raise RuntimeError(
-        "PySpark/AWS Glue não está disponível para processar os arquivos de eventos."
-    )
-
-# 4. Leitura e Processamento dos Micro-lotes via Spark Structured Streaming
-print("\n 4. Lendo micro-lotes via Spark Structured Streaming (checkpointLocation)...")
-
-alunos_landing = (
-    os.path.join(EVENTS_LANDING_BASE, "alunos")
-    if LOCAL_MODE
-    else f"{EVENTS_LANDING_BASE}alunos/"
-)
-checkpoint_alunos = (
-    os.path.join(CHECKPOINT_BASE, "alunos")
-    if LOCAL_MODE
-    else f"{CHECKPOINT_BASE}alunos/"
-)
-
+spark = None
 processed_alunos_valid_count = 0
 processed_alunos_quarantine_count = 0
 processed_metas_valid_count = 0
 processed_metas_quarantine_count = 0
 processed_metas_by_domain = {"municipio": 0, "uf": 0, "brasil": 0}
 latency_stats = {"avg_sec": 0.0, "min_sec": 0.0, "max_sec": 0.0}
+
+if __name__ == "__main__":
+    # 3. Pré-checagem de Eventos (verificação prévia de dados)
+    events_exist = False
+    if LOCAL_MODE:
+        events_exist = check_local_events_exist(EVENTS_LANDING_BASE)
+    else:
+        prefix_check = "bronze/events_raw_landing/"
+        events_exist = check_s3_events_exist(S3_BUCKET, prefix_check)
+
+    if not events_exist:
+        print("\n" + "=" * 75)
+        print(
+            " [SEM DADOS NOVOS] Nenhum novo evento localizado no Landing Zone (Status SKIPPED)."
+        )
+        print(
+            "Processamento de eventos ignorado: não há arquivos novos na landing zone."
+        )
+        print("=" * 75)
+
+        # Grava manifesto de auditoria SKIPPED
+        manifest_data = {
+            "job_name": job_name,
+            "run_id": run_id,
+            "ingestion_date": ingestion_date,
+            "status": "SKIPPED (No New Events)",
+            "processed_events_count": 0,
+            "message": "Nenhum arquivo NDJSON localizado no buffer de landing zone.",
+        }
+
+        if not LOCAL_MODE and HAS_BOTO3:
+            s3_client = boto3.client("s3")
+            manifest_key = f"auditoria/events/ingestion_date={ingestion_date}/run_id={run_id}/manifest.json"
+            s3_client.put_object(
+                Bucket=S3_BUCKET,
+                Key=manifest_key,
+                Body=json.dumps(manifest_data, indent=2),
+                ContentType="application/json",
+            )
+            print(
+                f" [Auditoria Eventos] Manifesto SKIPPED salvo no S3: s3://{S3_BUCKET}/{manifest_key}"
+            )
+        else:
+            os.makedirs(AUDIT_PATH, exist_ok=True)
+            with open(os.path.join(AUDIT_PATH, f"manifest_{run_id}.json"), "w") as f:
+                json.dump(manifest_data, f, indent=2)
+            print(f" [Auditoria Eventos] Manifesto salvo localmente em: {AUDIT_PATH}")
+
+        sys.exit(0)
+
+    # 1. Inicializa Spark somente quando há arquivos para processar.
+    if HAS_GLUE:
+        sc = SparkContext()
+        glueContext = GlueContext(sc)
+        spark = glueContext.spark_session
+    elif HAS_PYSPARK:
+        spark = (
+            SparkSession.builder.appName("04_events_processor")
+            .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+            .config(
+                "spark.sql.catalog.spark_catalog",
+                "org.apache.spark.sql.delta.catalog.DeltaCatalog",
+            )
+            .config("spark.sql.streaming.schemaInference", "true")
+            .getOrCreate()
+        )
+    else:
+        spark = None
+
+    if spark:
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        spark.conf.set("spark.sql.streaming.schemaInference", "true")
+    else:
+        raise RuntimeError(
+            "PySpark/AWS Glue não está disponível para processar os arquivos de eventos."
+        )
+
+    # 4. Leitura e Processamento dos Micro-lotes via Spark Structured Streaming
+    print(
+        "\n 4. Lendo micro-lotes via Spark Structured Streaming (checkpointLocation)..."
+    )
+
+    alunos_landing = (
+        os.path.join(EVENTS_LANDING_BASE, "alunos")
+        if LOCAL_MODE
+        else f"{EVENTS_LANDING_BASE}alunos/"
+    )
+    checkpoint_alunos = (
+        os.path.join(CHECKPOINT_BASE, "alunos")
+        if LOCAL_MODE
+        else f"{CHECKPOINT_BASE}alunos/"
+    )
 
 
 def _student_contract_helpers():
@@ -538,30 +544,32 @@ def process_alunos_batch(df_batch, batch_id):
     processed_alunos_valid_count += valid_count
 
 
-def process_metas_batch(df_batch, batch_id, domain):
-    """Valida e aplica o micro-lote de metas no destino Silver harmonizado com Quarentena/DLQ."""
-    global processed_metas_valid_count, processed_metas_quarantine_count
-
-    if domain not in ("municipio", "uf", "brasil"):
+def _get_meta_domain_config(domain):
+    """Retorna as chaves e regras de negócio específicas de cada domínio."""
+    configurations = {
+        "municipio": {
+            "territory_key": "id_municipio",
+            "expected_rede": "Municipal",
+            "business_keys": ["id_municipio", "ano", "rede"],
+        },
+        "uf": {
+            "territory_key": "sigla_uf",
+            "expected_rede": "Pública",
+            "business_keys": ["sigla_uf", "ano", "rede"],
+        },
+        "brasil": {
+            "territory_key": None,
+            "expected_rede": "Pública",
+            "business_keys": ["ano", "rede"],
+        },
+    }
+    if domain not in configurations:
         raise ValueError(f"Domínio de meta não suportado: {domain}")
+    return configurations[domain]
 
-    total_batch_raw = df_batch.count()
-    if total_batch_raw == 0:
-        return
 
-    if domain == "municipio":
-        territory_key = "id_municipio"
-        expected_rede = "Municipal"
-        business_keys = ["id_municipio", "ano", "rede"]
-    elif domain == "uf":
-        territory_key = "sigla_uf"
-        expected_rede = "Pública"
-        business_keys = ["sigla_uf", "ano", "rede"]
-    else:
-        territory_key = None
-        expected_rede = "Pública"
-        business_keys = ["ano", "rede"]
-
+def _build_meta_invalid_condition(domain, config):
+    """Monta a expressão Spark que identifica eventos de meta inválidos."""
     invalid_condition = (
         F.col("event_id").isNull()
         | (F.trim(F.col("event_id")) == "")
@@ -574,59 +582,54 @@ def process_metas_batch(df_batch, batch_id, domain):
         | F.to_timestamp(F.col("event_time")).isNull()
         | F.col("ano").isNull()
         | F.col("rede").isNull()
-        | (F.col("rede") != expected_rede)
+        | (F.col("rede") != config["expected_rede"])
         | F.col("meta_alfabetizacao_2030").isNull()
         | (F.col("meta_alfabetizacao_2030") != 80.0)
     )
-
+    territory_key = config["territory_key"]
     if territory_key:
         invalid_condition = (
             invalid_condition
             | F.col(territory_key).isNull()
             | (F.trim(F.col(territory_key)) == "")
         )
+    return invalid_condition
 
-    df_invalid = df_batch.filter(invalid_condition)
-    df_valid = df_batch.filter(~invalid_condition)
 
+def _quarantine_invalid_meta_events(df_invalid, domain):
+    """Persiste eventos inválidos na DLQ e atualiza o contador global."""
+    global processed_metas_quarantine_count
     quarantine_count = df_invalid.count()
-    valid_count = df_valid.count()
-
-    if quarantine_count > 0:
-        print(
-            f"  ⚠️  [QUARENTENA / DLQ] {quarantine_count:,} eventos de metas ({domain}) inválidos isolados."
-        )
-        metas_quarantine_target = (
-            os.path.join(QUARANTINE_PATH, f"metas_{domain}")
-            if LOCAL_MODE
-            else f"{QUARANTINE_PATH}metas_{domain}/"
-        )
-        df_quarantine = df_invalid.withColumn(
-            "_quarantine_reason",
-            F.lit(f"Evento de meta inválido para o domínio '{domain}'"),
-        ).withColumn("_quarantined_at", F.current_timestamp())
-
-        df_quarantine.write.mode("append").parquet(metas_quarantine_target)
-        print(f"     └─ Eventos descartados isolados em: {metas_quarantine_target}")
-        processed_metas_quarantine_count += quarantine_count
-
-    if valid_count == 0:
-        return
+    if quarantine_count == 0:
+        return 0
 
     print(
-        f"  └─  Eventos de metas válidos ({domain}, micro-lote {batch_id}): "
-        f"{valid_count:,} registros em processamento."
+        f"  ⚠️  [QUARENTENA / DLQ] {quarantine_count:,} eventos de metas ({domain}) inválidos isolados."
     )
+    target = (
+        os.path.join(QUARANTINE_PATH, f"metas_{domain}")
+        if LOCAL_MODE
+        else f"{QUARANTINE_PATH}metas_{domain}/"
+    )
+    quarantine = df_invalid.withColumn(
+        "_quarantine_reason",
+        F.lit(f"Evento de meta inválido para o domínio '{domain}'"),
+    ).withColumn("_quarantined_at", F.current_timestamp())
+    quarantine.write.mode("append").parquet(target)
+    print(f"     └─ Eventos descartados isolados em: {target}")
+    processed_metas_quarantine_count += quarantine_count
+    return quarantine_count
 
+
+def _prepare_valid_meta_events(df_valid, business_keys):
+    """Aplica proveniência, deduplicação e timestamps aos eventos válidos."""
     df_valid = df_valid.withColumn(
         "_source", F.coalesce(F.col("_source"), F.lit("streaming_event"))
     )
-
     event_window = Window.partitionBy(*business_keys).orderBy(
-        F.col("event_time").desc(),
-        F.col("event_id").desc(),
+        F.col("event_time").desc(), F.col("event_id").desc()
     )
-    df_valid = (
+    return (
         df_valid.withColumn("_event_rank", F.row_number().over(event_window))
         .filter(F.col("_event_rank") == 1)
         .drop("_event_rank")
@@ -636,46 +639,72 @@ def process_metas_batch(df_batch, batch_id, domain):
         .withColumn("_processed_silver_at", F.current_timestamp())
     )
 
-    # Destinos Delta harmonizados com a Silver Batch (silver/metas_municipio, etc)
-    meta_target_path = f"{SILVER_PATH}metas_{domain}/"
-    print(f"  └─  Persistindo eventos de metas na Camada Silver: {meta_target_path}")
 
-    if HAS_GLUE:
-        is_delta = DeltaTable.isDeltaTable(spark, meta_target_path)
-        if is_delta:
-            delta_target = DeltaTable.forPath(spark, meta_target_path)
-            target_cols = set(delta_target.toDF().schema.names)
-            missing_keys = set(business_keys) - target_cols
-            if missing_keys:
-                raise ValueError(
-                    f"A tabela Delta {meta_target_path} não contém as chaves "
-                    f"de negócio esperadas: {sorted(missing_keys)}."
-                )
-            merge_cols = [
-                column for column in df_valid.columns if column in target_cols
-            ]
-            update_cols = [
-                column for column in merge_cols if column not in business_keys
-            ]
-            merge_condition = " AND ".join(
-                f"target.{column} = source.{column}" for column in business_keys
-            )
-
-            delta_target.alias("target").merge(
-                source=df_valid.alias("source"), condition=merge_condition
-            ).whenMatchedUpdate(
-                set={column: f"source.{column}" for column in update_cols}
-            ).whenNotMatchedInsert(
-                values={column: f"source.{column}" for column in merge_cols}
-            ).execute()
-            print("  MERGE INTO de metas executado com sucesso no Delta Lake Silver.")
-        else:
-            df_valid.write.format("delta").mode("append").save(meta_target_path)
-            print("  Eventos de metas gravados por append na Silver.")
-    else:
-        df_valid.write.mode("append").parquet(meta_target_path)
+def _merge_meta_events(df_valid, domain, business_keys):
+    """Persiste o lote de metas via MERGE Delta ou append de fallback."""
+    target_path = f"{SILVER_PATH}metas_{domain}/"
+    print(f"  └─  Persistindo eventos de metas na Camada Silver: {target_path}")
+    if not HAS_GLUE:
+        df_valid.write.mode("append").parquet(target_path)
         print("  Eventos de metas gravados na Silver em modo fallback.")
+        return
 
+    if not DeltaTable.isDeltaTable(spark, target_path):
+        df_valid.write.format("delta").mode("append").save(target_path)
+        print("  Eventos de metas gravados por append na Silver.")
+        return
+
+    delta_target = DeltaTable.forPath(spark, target_path)
+    target_cols = set(delta_target.toDF().schema.names)
+    missing_keys = set(business_keys) - target_cols
+    if missing_keys:
+        raise ValueError(
+            f"A tabela Delta {target_path} não contém as chaves "
+            f"de negócio esperadas: {sorted(missing_keys)}."
+        )
+    merge_cols = [column for column in df_valid.columns if column in target_cols]
+    update_cols = [column for column in merge_cols if column not in business_keys]
+    merge_condition = " AND ".join(
+        f"target.{column} = source.{column}" for column in business_keys
+    )
+    (
+        delta_target.alias("target")
+        .merge(source=df_valid.alias("source"), condition=merge_condition)
+        .whenMatchedUpdate(set={column: f"source.{column}" for column in update_cols})
+        .whenNotMatchedInsert(
+            values={column: f"source.{column}" for column in merge_cols}
+        )
+        .execute()
+    )
+    print("  MERGE INTO de metas executado com sucesso no Delta Lake Silver.")
+
+
+def process_metas_batch(df_batch, batch_id, domain):
+    """Valida e aplica o micro-lote de metas na Silver com Quarentena/DLQ."""
+    global processed_metas_valid_count
+
+    config = _get_meta_domain_config(domain)
+    if df_batch.count() == 0:
+        return
+
+    invalid_condition = _build_meta_invalid_condition(domain, config)
+    df_invalid = df_batch.filter(invalid_condition)
+    df_valid = df_batch.filter(~invalid_condition)
+    _quarantine_invalid_meta_events(df_invalid, domain)
+
+    valid_count = df_valid.count()
+    if valid_count == 0:
+        return
+
+    print(
+        f"  └─  Eventos de metas válidos ({domain}, micro-lote {batch_id}): "
+        f"{valid_count:,} registros em processamento."
+    )
+    df_valid = _prepare_valid_meta_events(df_valid, config["business_keys"])
+    _merge_meta_events(df_valid, domain, config["business_keys"])
+
+    # Mantém a métrica de válidos baseada nos registros válidos recebidos,
+    # antes da deduplicação intralote, preservando o contrato anterior.
     processed_metas_valid_count += valid_count
     processed_metas_by_domain[domain] += valid_count
 
@@ -771,150 +800,157 @@ def process_meta_streams():
             raise
 
 
-if HAS_PYSPARK and spark:
+if __name__ == "__main__":
+    if HAS_PYSPARK and spark:
+        # -----------------------------------------------------------------------------
+        # 4.1 Processamento de Eventos de ALUNOS e METAS (Structured Streaming)
+        # -----------------------------------------------------------------------------
+        process_student_stream()
+        process_meta_streams()
+
     # -----------------------------------------------------------------------------
-    # 4.1 Processamento de Eventos de ALUNOS e METAS (Structured Streaming)
+    # 5. Manifesto de Auditoria e Relatório de Qualidade de Eventos
     # -----------------------------------------------------------------------------
-    process_student_stream()
-    process_meta_streams()
+    total_valid = processed_alunos_valid_count + processed_metas_valid_count
+    total_quarantine = (
+        processed_alunos_quarantine_count + processed_metas_quarantine_count
+    )
+    total_processed = total_valid + total_quarantine
 
-# -----------------------------------------------------------------------------
-# 5. Manifesto de Auditoria e Relatório de Qualidade de Eventos
-# -----------------------------------------------------------------------------
-total_valid = processed_alunos_valid_count + processed_metas_valid_count
-total_quarantine = processed_alunos_quarantine_count + processed_metas_quarantine_count
-total_processed = total_valid + total_quarantine
+    print("\n" + "=" * 75)
+    print(
+        f" PROCESSAMENTO DE EVENTOS DE ALUNOS: {processed_alunos_valid_count:,} válidos | {processed_alunos_quarantine_count:,} em quarentena."
+    )
+    print(
+        f" PROCESSAMENTO DE EVENTOS DE METAS : {processed_metas_valid_count:,} válidos | {processed_metas_quarantine_count:,} em quarentena."
+    )
+    print(
+        f"Concluído. Total lido: {total_processed:,} | Válidos salvos na Silver: {total_valid:,}."
+    )
+    print("=" * 75)
 
-print("\n" + "=" * 75)
-print(
-    f" PROCESSAMENTO DE EVENTOS DE ALUNOS: {processed_alunos_valid_count:,} válidos | {processed_alunos_quarantine_count:,} em quarentena."
-)
-print(
-    f" PROCESSAMENTO DE EVENTOS DE METAS : {processed_metas_valid_count:,} válidos | {processed_metas_quarantine_count:,} em quarentena."
-)
-print(
-    f"Concluído. Total lido: {total_processed:,} | Válidos salvos na Silver: {total_valid:,}."
-)
-print("=" * 75)
+    manifest_data = {
+        "job_name": job_name,
+        "run_id": run_id,
+        "ingestion_date": ingestion_date,
+        "status": "SUCCEEDED",
+        "total_events_processed": total_processed,
+        "valid_events_count": total_valid,
+        "quarantined_events_count": total_quarantine,
+        "alunos_events_valid_count": processed_alunos_valid_count,
+        "alunos_events_quarantine_count": processed_alunos_quarantine_count,
+        "metas_events_valid_count": processed_metas_valid_count,
+        "metas_events_quarantine_count": processed_metas_quarantine_count,
+        "metas_events_by_domain": processed_metas_by_domain,
+        "latency_metrics_seconds": latency_stats,
+        "quarantine_s3_prefix": QUARANTINE_PATH,
+        "streaming_engine": "Spark Structured Streaming (Trigger AvailableNow + DLQ Quarantine)",
+        "message": "Eventos streaming processados com resiliência via DLQ e integrados à Camada Silver.",
+    }
 
-manifest_data = {
-    "job_name": job_name,
-    "run_id": run_id,
-    "ingestion_date": ingestion_date,
-    "status": "SUCCEEDED",
-    "total_events_processed": total_processed,
-    "valid_events_count": total_valid,
-    "quarantined_events_count": total_quarantine,
-    "alunos_events_valid_count": processed_alunos_valid_count,
-    "alunos_events_quarantine_count": processed_alunos_quarantine_count,
-    "metas_events_valid_count": processed_metas_valid_count,
-    "metas_events_quarantine_count": processed_metas_quarantine_count,
-    "metas_events_by_domain": processed_metas_by_domain,
-    "latency_metrics_seconds": latency_stats,
-    "quarantine_s3_prefix": QUARANTINE_PATH,
-    "streaming_engine": "Spark Structured Streaming (Trigger AvailableNow + DLQ Quarantine)",
-    "message": "Eventos streaming processados com resiliência via DLQ e integrados à Camada Silver.",
-}
-
-# Relatório formal de qualidade da esteira de eventos
-quality_report_data = {
-    "run_id": run_id,
-    "layer": "events_streaming",
-    "status": "APPROVED",
-    "checks": [
-        {
-            "rule_id": "EVENTS-SCHEMA-CONTRACT-DLQ",
-            "scope": "streaming_events",
-            "status": "PASS",
-            "blocking": False,
-            "observed_valid": total_valid,
-            "observed_quarantine": total_quarantine,
-            "quarantine_ratio_percent": round(
-                (
-                    (total_quarantine / float(total_processed) * 100.0)
-                    if total_processed > 0
-                    else 0.0
+    # Relatório formal de qualidade da esteira de eventos
+    quality_report_data = {
+        "run_id": run_id,
+        "layer": "events_streaming",
+        "status": "APPROVED",
+        "checks": [
+            {
+                "rule_id": "EVENTS-SCHEMA-CONTRACT-DLQ",
+                "scope": "streaming_events",
+                "status": "PASS",
+                "blocking": False,
+                "observed_valid": total_valid,
+                "observed_quarantine": total_quarantine,
+                "quarantine_ratio_percent": round(
+                    (
+                        (total_quarantine / float(total_processed) * 100.0)
+                        if total_processed > 0
+                        else 0.0
+                    ),
+                    2,
                 ),
-                2,
-            ),
-            "source": "events_raw_landing",
-            "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "detail": f"{total_quarantine} eventos com inconsistência foram isolados na quarentena sem interromper o pipeline.",
-        }
-    ],
-}
+                "source": "events_raw_landing",
+                "timestamp_utc": datetime.datetime.now(
+                    datetime.timezone.utc
+                ).isoformat(),
+                "detail": f"{total_quarantine} eventos com inconsistência foram isolados na quarentena sem interromper o pipeline.",
+            }
+        ],
+    }
 
-if not LOCAL_MODE and HAS_BOTO3:
-    s3_client = boto3.client("s3")
-    manifest_key = f"auditoria/events/ingestion_date={ingestion_date}/run_id={run_id}/manifest.json"
-    s3_client.put_object(
-        Bucket=S3_BUCKET,
-        Key=manifest_key,
-        Body=json.dumps(manifest_data, indent=2),
-        ContentType="application/json",
-    )
-    print(
-        f" [Auditoria Eventos] Manifesto salvo no S3: s3://{S3_BUCKET}/{manifest_key}"
-    )
-
-    quality_key = f"auditoria/events/ingestion_date={ingestion_date}/run_id={run_id}/quality_report.json"
-    s3_client.put_object(
-        Bucket=S3_BUCKET,
-        Key=quality_key,
-        Body=json.dumps(quality_report_data, indent=2),
-        ContentType="application/json",
-    )
-    print(
-        f" [Auditoria Eventos] Relatório de Qualidade salvo no S3: s3://{S3_BUCKET}/{quality_key}"
-    )
-
-    # A atualização na Silver deve invalidar o short-circuit da Gold
-    if total_valid > 0:
-        silver_manifest_data = {
-            "job_name": job_name,
-            "run_id": run_id,
-            "ingestion_date": ingestion_date,
-            "status": "SUCCEEDED",
-            "total_events_processed": total_valid,
-            "silver_dim_municipio_s3_prefix": f"{SILVER_PATH}dim_municipio/",
-            "message": "Atualização incremental via Streaming Events integrada à Camada Silver.",
-        }
-        silver_manifest_key = f"auditoria/silver/ingestion_date={ingestion_date}/run_id={run_id}/manifest.json"
+    if not LOCAL_MODE and HAS_BOTO3:
+        s3_client = boto3.client("s3")
+        manifest_key = f"auditoria/events/ingestion_date={ingestion_date}/run_id={run_id}/manifest.json"
         s3_client.put_object(
             Bucket=S3_BUCKET,
-            Key=silver_manifest_key,
-            Body=json.dumps(silver_manifest_data, indent=2),
+            Key=manifest_key,
+            Body=json.dumps(manifest_data, indent=2),
             ContentType="application/json",
         )
         print(
-            f" [Governança Silver] Manifesto de atualização ativado para a Camada Gold: s3://{S3_BUCKET}/{silver_manifest_key}"
+            f" [Auditoria Eventos] Manifesto salvo no S3: s3://{S3_BUCKET}/{manifest_key}"
         )
-else:
-    os.makedirs(AUDIT_PATH, exist_ok=True)
-    with open(os.path.join(AUDIT_PATH, f"manifest_{run_id}.json"), "w") as f:
-        json.dump(manifest_data, f, indent=2)
-    with open(os.path.join(AUDIT_PATH, f"quality_report_{run_id}.json"), "w") as f:
-        json.dump(quality_report_data, f, indent=2)
-    print(
-        f" [Auditoria Eventos] Manifesto e Relatório de Qualidade salvos localmente em: {AUDIT_PATH}"
-    )
 
-    if total_valid > 0:
-        silver_audit_dir = "data/auditoria/silver/"
-        os.makedirs(silver_audit_dir, exist_ok=True)
-        silver_manifest_data = {
-            "job_name": job_name,
-            "run_id": run_id,
-            "ingestion_date": ingestion_date,
-            "status": "SUCCEEDED",
-            "total_events_processed": total_valid,
-            "silver_dim_municipio_s3_prefix": os.path.join(
-                SILVER_PATH, "dim_municipio"
-            ),
-            "message": "Atualização incremental via Streaming Events.",
-        }
-        with open(os.path.join(silver_audit_dir, f"manifest_{run_id}.json"), "w") as f:
-            json.dump(silver_manifest_data, f, indent=2)
-        print(
-            f" [Governança Silver] Manifesto de atualização salvo localmente em: {silver_audit_dir}"
+        quality_key = f"auditoria/events/ingestion_date={ingestion_date}/run_id={run_id}/quality_report.json"
+        s3_client.put_object(
+            Bucket=S3_BUCKET,
+            Key=quality_key,
+            Body=json.dumps(quality_report_data, indent=2),
+            ContentType="application/json",
         )
+        print(
+            f" [Auditoria Eventos] Relatório de Qualidade salvo no S3: s3://{S3_BUCKET}/{quality_key}"
+        )
+
+        # A atualização na Silver deve invalidar o short-circuit da Gold
+        if total_valid > 0:
+            silver_manifest_data = {
+                "job_name": job_name,
+                "run_id": run_id,
+                "ingestion_date": ingestion_date,
+                "status": "SUCCEEDED",
+                "total_events_processed": total_valid,
+                "silver_dim_municipio_s3_prefix": f"{SILVER_PATH}dim_municipio/",
+                "message": "Atualização incremental via Streaming Events integrada à Camada Silver.",
+            }
+            silver_manifest_key = f"auditoria/silver/ingestion_date={ingestion_date}/run_id={run_id}/manifest.json"
+            s3_client.put_object(
+                Bucket=S3_BUCKET,
+                Key=silver_manifest_key,
+                Body=json.dumps(silver_manifest_data, indent=2),
+                ContentType="application/json",
+            )
+            print(
+                f" [Governança Silver] Manifesto de atualização ativado para a Camada Gold: s3://{S3_BUCKET}/{silver_manifest_key}"
+            )
+    else:
+        os.makedirs(AUDIT_PATH, exist_ok=True)
+        with open(os.path.join(AUDIT_PATH, f"manifest_{run_id}.json"), "w") as f:
+            json.dump(manifest_data, f, indent=2)
+        with open(os.path.join(AUDIT_PATH, f"quality_report_{run_id}.json"), "w") as f:
+            json.dump(quality_report_data, f, indent=2)
+        print(
+            f" [Auditoria Eventos] Manifesto e Relatório de Qualidade salvos localmente em: {AUDIT_PATH}"
+        )
+
+        if total_valid > 0:
+            silver_audit_dir = "data/auditoria/silver/"
+            os.makedirs(silver_audit_dir, exist_ok=True)
+            silver_manifest_data = {
+                "job_name": job_name,
+                "run_id": run_id,
+                "ingestion_date": ingestion_date,
+                "status": "SUCCEEDED",
+                "total_events_processed": total_valid,
+                "silver_dim_municipio_s3_prefix": os.path.join(
+                    SILVER_PATH, "dim_municipio"
+                ),
+                "message": "Atualização incremental via Streaming Events.",
+            }
+            with open(
+                os.path.join(silver_audit_dir, f"manifest_{run_id}.json"), "w"
+            ) as f:
+                json.dump(silver_manifest_data, f, indent=2)
+            print(
+                f" [Governança Silver] Manifesto de atualização salvo localmente em: {silver_audit_dir}"
+            )

@@ -615,3 +615,78 @@ def test_project_curated_students_rejects_unrepresentable_integer_values(
 
     with pytest.raises(ValueError, match="incompatíveis com os tipos"):
         project_curated_students(dataframe)
+
+
+# Cobertura direta dos helpers extraídos de standardize_dictionary_fields.
+def test_dictionary_schema_helper_rejects_missing_required_columns(spark_session):
+    from common.quality_lib import _validate_dictionary_schema
+
+    dictionary = spark_session.createDataFrame([("alunos",)], ["id_tabela"])
+    with pytest.raises(ValueError, match="colunas obrigatórias"):
+        _validate_dictionary_schema(dictionary)
+
+
+def test_dictionary_target_helper_rejects_missing_and_reserved_columns(spark_session):
+    from common.quality_lib import _validate_dictionary_target
+
+    dataframe = spark_session.createDataFrame([("3",)], ["rede"])
+    with pytest.raises(ValueError, match="não existe"):
+        _validate_dictionary_target(dataframe, "alunos", "serie")
+    with pytest.raises(ValueError, match="já existe"):
+        _validate_dictionary_target(
+            dataframe.withColumn(
+                "rede_descricao", __import__("pyspark").sql.functions.lit("Municipal")
+            ),
+            "alunos",
+            "rede",
+        )
+
+
+def test_build_dictionary_mappings_rejects_empty_and_conflicting_mapping(spark_session):
+    from common.quality_lib import _build_dictionary_mappings
+
+    empty = spark_session.createDataFrame(
+        [], "id_tabela string, nome_coluna string, chave string, valor string"
+    )
+    with pytest.raises(ValueError, match="não contém valores"):
+        _build_dictionary_mappings(empty, "alunos", "rede")
+    conflict = spark_session.createDataFrame(
+        [("alunos", "rede", "3", "Municipal"), ("alunos", "rede", "3", "Estadual")],
+        ["id_tabela", "nome_coluna", "chave", "valor"],
+    )
+    with pytest.raises(ValueError, match="conflitantes"):
+        _build_dictionary_mappings(conflict, "alunos", "rede")
+
+
+def test_build_dictionary_aliases_rejects_ambiguous_alias(spark_session):
+    from common.quality_lib import _build_dictionary_mappings, _build_dictionary_aliases
+
+    dictionary = spark_session.createDataFrame(
+        [("alunos", "rede", "3", "Municipal"), ("alunos", "rede", "4", "Estadual")],
+        ["id_tabela", "nome_coluna", "chave", "valor"],
+    )
+    mappings = _build_dictionary_mappings(dictionary, "alunos", "rede")
+    with pytest.raises(ValueError, match="ambígua"):
+        _build_dictionary_aliases(mappings, "alunos", "rede", {"Municipal": "4"})
+
+
+def test_build_single_dictionary_alias_rejects_unknown_key(spark_session):
+    from common.quality_lib import (
+        _build_dictionary_mappings,
+        _build_single_dictionary_alias,
+    )
+
+    dictionary = spark_session.createDataFrame(
+        [("alunos", "rede", "3", "Municipal")],
+        ["id_tabela", "nome_coluna", "chave", "valor"],
+    )
+    mappings = _build_dictionary_mappings(dictionary, "alunos", "rede")
+    with pytest.raises(ValueError, match="chave inexistente"):
+        _build_single_dictionary_alias(mappings, "Município", "9", "alunos", "rede")
+
+
+def test_validate_dictionary_matches_returns_dataframe_when_no_flags(spark_session):
+    from common.quality_lib import _validate_dictionary_matches
+
+    dataframe = spark_session.createDataFrame([("3",)], ["rede"])
+    assert _validate_dictionary_matches(dataframe, "alunos", ["rede"], []) is dataframe

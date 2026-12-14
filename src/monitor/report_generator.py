@@ -271,7 +271,9 @@ def _build_gold_summary(manifest_data: dict):
             manifest_data.get("output_rows_metas"), skipped, lambda value: f"{value:,}"
         )
         out_feat = _format_manifest_metric(
-            manifest_data.get("output_rows_features"), skipped, lambda value: f"{value:,}"
+            manifest_data.get("output_rows_features"),
+            skipped,
+            lambda value: f"{value:,}",
         )
         indicator_breakdown = _format_level_counts(
             manifest_data.get("output_rows_indicadores_by_level", {})

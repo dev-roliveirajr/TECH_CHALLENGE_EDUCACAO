@@ -6,7 +6,7 @@ Descrição: Plano de controle para consumo e processamento incremental de event
 em tempo quase real (Streaming / Micro-batch).
 Verifica a presença de novos eventos na Landing Zone (S3 ou local), executa o
 processador Delta Lake Silver (04_events_processor), atualiza a Camada Gold
-(03_gold_aggregation) e sincroniza os datasets Parquet em 'data/features/'.
+(03_gold_aggregation) e sincroniza os datasets Parquet em 'data/'.
 ===============================================================================
 """
 
@@ -334,22 +334,20 @@ def run_local_script_fallback(job_name: str) -> str:
 
 
 def sync_gold_features_locally():
-    """Sincroniza e consolida os datasets Parquet da Camada Gold do S3 para 'data/features/'."""
+    """Sincroniza e consolida os datasets Parquet da Camada Gold do S3 para 'data/'."""
     print("\n--------------------------------------------------")
-    print(
-        " Sincronizando e consolidando datasets Gold localmente em 'data/features/'..."
-    )
+    print(" Sincronizando e consolidando datasets Gold localmente em 'data/'...")
     print("--------------------------------------------------")
 
     s3_client = get_s3_client()
     if not s3_client or not pd:
         print(
-            " boto3 ou pandas indisponível. Mantendo arquivos de 'data/features/' sem alterações."
+            " boto3 ou pandas indisponível. Mantendo arquivos de 'data/' sem alterações."
         )
         print("--------------------------------------------------\n")
         return
 
-    local_output_dir = os.path.join(os.getcwd(), "data", "features")
+    local_output_dir = os.path.join(os.getcwd(), "data")
     os.makedirs(local_output_dir, exist_ok=True)
 
     gold_datasets = {
@@ -401,7 +399,7 @@ def sync_gold_features_locally():
                 shutil.rmtree(temp_dir, ignore_errors=True)
     except Exception as s3_err:
         print(
-            f" Sincronização S3 ignorada ({s3_err}). Mantendo arquivos locais em 'data/features/'."
+            f" Sincronização S3 ignorada ({s3_err}). Mantendo arquivos locais em 'data/'."
         )
 
     print("--------------------------------------------------\n")

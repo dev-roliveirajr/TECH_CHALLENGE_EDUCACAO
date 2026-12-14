@@ -154,20 +154,18 @@ def _fetch_and_print_job_logs(
 def sync_gold_features_locally():
     """
     Sincroniza e consolida os datasets Parquet da Camada Gold do S3 para a pasta local
-    'data/features/', unificando as partições dispersas em arquivos .parquet únicos:
-    - data/features/gold_desempenho_municipios.parquet
-    - data/features/gold_desempenho_ufs.parquet
-    - data/features/gold_desempenho_brasil.parquet
-    - data/features/gold_alunos_features.parquet
+    'data/', unificando as partições dispersas em arquivos .parquet únicos:
+    - data/gold_desempenho_municipios.parquet
+    - data/gold_desempenho_ufs.parquet
+    - data/gold_desempenho_brasil.parquet
+    - data/gold_alunos_features.parquet
     """
     print("\n--------------------------------------------------")
-    print(
-        " Sincronizando e consolidando datasets Gold localmente em 'data/features/'..."
-    )
+    print(" Sincronizando e consolidando datasets Gold localmente em 'data/'...")
     print("--------------------------------------------------")
 
     s3_client = get_s3_client()
-    local_output_dir = os.path.join(os.getcwd(), "data", "features")
+    local_output_dir = os.path.join(os.getcwd(), "data")
     os.makedirs(local_output_dir, exist_ok=True)
 
     gold_datasets = {
@@ -365,7 +363,7 @@ def main():
         print("\n ALERTA: Camada Gold falhou.")
         sys.exit(1)
 
-    # 4. Sincronização e consolidação local dos datasets da Gold em 'data/features/'
+    # 4. Sincronização e consolidação local dos datasets da Gold em 'data/'
     sync_gold_features_locally()
 
     print("\n" + "=" * 60)

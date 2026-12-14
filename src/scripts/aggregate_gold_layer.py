@@ -176,10 +176,7 @@ def _read_silver_municipality_dimension():
 
 
 def _read_silver_uf_dimension():
-    print(
-        "  Lendo a dimensão de UF da Camada Silver em: "
-        f"{SILVER_UF_DIM_PATH}"
-    )
+    print("  Lendo a dimensão de UF da Camada Silver em: " f"{SILVER_UF_DIM_PATH}")
     try:
         try:
             return spark.read.format("delta").load(SILVER_UF_DIM_PATH)
@@ -526,8 +523,12 @@ else:
 
     # 5. Feature Store Gold em nível de aluno.
     print(" 5. Construindo gold_alunos_features...")
+    df_avaliados_features = df_avaliados_mun.filter(
+        F.col("sigla_uf").isNotNull() & (F.trim(F.col("sigla_uf").cast("string")) != "")
+    )
+
     df_alunos_features = build_alunos_features(
-        df_silver,
+        df_avaliados_features,
         df_municipality_dimension,
         df_uf_dimension,
     )

@@ -81,20 +81,7 @@ def get_latest_approved_gold_manifest(
     required_datasets,
 ):
     """Resolve the latest committed Gold run and verify every required output."""
-    try:
-        pages = s3_client.get_paginator("list_objects_v2").paginate(
-            Bucket=bucket_name,
-            Prefix="auditoria/gold/",
-        )
-        manifests = [
-            item
-            for page in pages
-            for item in page.get("Contents", [])
-            if item.get("Key", "").endswith("/manifest.json")
-        ]
-    except ClientError as error:
-        raise RuntimeError("Não foi possível listar os manifestos Gold.") from error
-
+    manifests = _list_layer_manifests(s3_client, bucket_name, "auditoria/gold/", "Gold")
     for item in sorted(
         manifests,
         key=lambda manifest: manifest["LastModified"],
@@ -102,55 +89,94 @@ def get_latest_approved_gold_manifest(
     ):
         key = item["Key"]
         manifest = _read_manifest(s3_client, bucket_name, key, "Camada Gold")
-        if (
-            manifest.get("status") not in {"SUCCEEDED", "SKIPPED (Already Up-to-Date)"}
-            or manifest.get("gate_status") != "APPROVED"
-            or manifest.get("publication_status") != "COMMITTED"
-        ):
+        if not _is_approved_commit(manifest):
             continue
-
-        outputs = manifest.get("gold_s3_prefixes")
-        if not isinstance(outputs, dict):
-            raise ValueError(
-                f"O manifesto Gold comprometido '{key}' não lista os outputs."
-            )
-        missing = set(required_datasets).difference(outputs)
-        if missing:
-            raise ValueError(
-                f"O manifesto Gold comprometido '{key}' não lista todos os "
-                f"datasets obrigatórios: {sorted(missing)}."
-            )
-
-        for dataset in required_datasets:
-            uri = outputs[dataset]
-            expected_prefix = f"s3://{bucket_name}/gold/runs/"
-            if not isinstance(uri, str) or not uri.startswith(expected_prefix):
-                raise ValueError(
-                    f"O manifesto Gold comprometido '{key}' contém um prefixo "
-                    f"inválido para '{dataset}'."
-                )
-            prefix = uri.removeprefix(f"s3://{bucket_name}/")
-            try:
-                pages = s3_client.get_paginator("list_objects_v2").paginate(
-                    Bucket=bucket_name,
-                    Prefix=prefix,
-                )
-            except ClientError as error:
-                raise RuntimeError(
-                    f"Não foi possível validar o output Gold '{dataset}'."
-                ) from error
-            has_parquet = any(
-                object_item.get("Key", "").endswith(".parquet")
-                for page in pages
-                for object_item in page.get("Contents", [])
-            )
-            if not has_parquet:
-                raise ValueError(
-                    f"O manifesto Gold comprometido '{key}' aponta para um "
-                    f"output ausente ou sem Parquet: '{dataset}'."
-                )
+        _validate_gold_manifest_outputs(
+            s3_client, bucket_name, key, manifest, required_datasets
+        )
         return manifest
     return None
+
+
+def _list_layer_manifests(s3_client, bucket_name, prefix, layer_name):
+    """Lista os manifestos de uma camada, traduzindo erros do S3."""
+    try:
+        pages = s3_client.get_paginator("list_objects_v2").paginate(
+            Bucket=bucket_name,
+            Prefix=prefix,
+        )
+        return [
+            item
+            for page in pages
+            for item in page.get("Contents", [])
+            if item.get("Key", "").endswith("/manifest.json")
+        ]
+    except ClientError as error:
+        raise RuntimeError(
+            f"Não foi possível listar os manifestos {layer_name}."
+        ) from error
+
+
+def _is_approved_commit(manifest):
+    """Indica se o manifesto representa uma publicação aprovada e concluída."""
+    return (
+        manifest.get("status") in BRONZE_SUCCESS_STATUSES
+        and manifest.get("gate_status") == "APPROVED"
+        and manifest.get("publication_status") == "COMMITTED"
+    )
+
+
+def _validate_gold_manifest_outputs(
+    s3_client, bucket_name, manifest_key, manifest, required_datasets
+):
+    """Valida a presença e o conteúdo Parquet de todos os outputs Gold."""
+    outputs = manifest.get("gold_s3_prefixes")
+    if not isinstance(outputs, dict):
+        raise ValueError(
+            f"O manifesto Gold comprometido '{manifest_key}' não lista os outputs."
+        )
+
+    missing = set(required_datasets).difference(outputs)
+    if missing:
+        raise ValueError(
+            f"O manifesto Gold comprometido '{manifest_key}' não lista todos os "
+            f"datasets obrigatórios: {sorted(missing)}."
+        )
+
+    for dataset in required_datasets:
+        uri = outputs[dataset]
+        expected_prefix = f"s3://{bucket_name}/gold/runs/"
+        if not isinstance(uri, str) or not uri.startswith(expected_prefix):
+            raise ValueError(
+                f"O manifesto Gold comprometido '{manifest_key}' contém um prefixo "
+                f"inválido para '{dataset}'."
+            )
+        _validate_gold_dataset(s3_client, bucket_name, manifest_key, dataset, uri)
+
+
+def _validate_gold_dataset(s3_client, bucket_name, manifest_key, dataset, uri):
+    """Garante que o prefixo Gold publicado contém ao menos um arquivo Parquet."""
+    prefix = uri.removeprefix(f"s3://{bucket_name}/")
+    try:
+        pages = s3_client.get_paginator("list_objects_v2").paginate(
+            Bucket=bucket_name,
+            Prefix=prefix,
+        )
+        has_parquet = any(
+            object_item.get("Key", "").endswith(".parquet")
+            for page in pages
+            for object_item in page.get("Contents", [])
+        )
+    except ClientError as error:
+        raise RuntimeError(
+            f"Não foi possível validar o output Gold '{dataset}'."
+        ) from error
+
+    if not has_parquet:
+        raise ValueError(
+            f"O manifesto Gold comprometido '{manifest_key}' aponta para um "
+            f"output ausente ou sem Parquet: '{dataset}'."
+        )
 
 
 def get_latest_approved_silver_manifest(s3_client, bucket_name):

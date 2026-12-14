@@ -215,158 +215,195 @@ def standardize_dictionary_fields(
     dataframe, dictionary, source_table, columns, input_aliases=None
 ):
     """Padroniza campos codificados e acrescenta seus valores nominais do dicionário."""
-    missing_columns = {"id_tabela", "nome_coluna", "chave", "valor"} - set(
-        dictionary.columns
-    )
-    if missing_columns:
+    _validate_dictionary_schema(dictionary)
+    missing_flags = []
+
+    for index, column in enumerate(columns):
+        _validate_dictionary_target(dataframe, source_table, column)
+        mappings = _build_dictionary_mappings(dictionary, source_table, column)
+        aliases = _build_dictionary_aliases(
+            mappings, source_table, column, input_aliases or {}
+        )
+        dataframe, missing_flag = _join_dictionary_mapping(
+            dataframe, aliases, column, index
+        )
+        missing_flags.append(missing_flag)
+
+    return _validate_dictionary_matches(dataframe, source_table, columns, missing_flags)
+
+
+def _validate_dictionary_schema(dictionary):
+    """Verifica a estrutura mínima exigida da tabela de dicionário."""
+    required = {"id_tabela", "nome_coluna", "chave", "valor"}
+    missing = required - set(dictionary.columns)
+    if missing:
         raise ValueError(
             "A tabela dicionário não contém as colunas obrigatórias: "
-            f"{sorted(missing_columns)}."
+            f"{sorted(missing)}."
         )
 
-    missing_flags = []
-    for index, column in enumerate(columns):
-        if column not in dataframe.columns:
-            raise ValueError(
-                f"A coluna codificada '{column}' não existe na tabela "
-                f"'{source_table}'."
-            )
 
-        value_column = f"{column}_descricao"
-        if value_column in dataframe.columns:
-            raise ValueError(f"A coluna de valor nominal '{value_column}' já existe.")
-
-        mappings = (
-            dictionary.filter(
-                (F.col("id_tabela") == F.lit(source_table))
-                & (F.col("nome_coluna") == F.lit(column))
-            )
-            .select(
-                F.trim(F.col("chave").cast("string")).alias("_dictionary_key"),
-                F.trim(F.col("valor").cast("string")).alias("_dictionary_value"),
-            )
-            .filter(
-                F.col("_dictionary_key").isNotNull()
-                & F.col("_dictionary_value").isNotNull()
-            )
-            .dropDuplicates()
+def _validate_dictionary_target(dataframe, source_table, column):
+    """Valida a coluna codificada e o nome reservado para sua descrição."""
+    if column not in dataframe.columns:
+        raise ValueError(
+            f"A coluna codificada '{column}' não existe na tabela '{source_table}'."
         )
-        if not mappings.limit(1).count():
-            raise ValueError(
-                f"O dicionário não contém valores para " f"'{source_table}.{column}'."
-            )
+    value_column = f"{column}_descricao"
+    if value_column in dataframe.columns:
+        raise ValueError(f"A coluna de valor nominal '{value_column}' já existe.")
 
-        conflicting_key = (
-            mappings.groupBy("_dictionary_key")
-            .agg(F.countDistinct("_dictionary_value").alias("_value_count"))
-            .filter(F.col("_value_count") > 1)
-            .limit(1)
-            .first()
+
+def _build_dictionary_mappings(dictionary, source_table, column):
+    """Seleciona e valida as relações chave/valor de uma coluna do dicionário."""
+    mappings = (
+        dictionary.filter(
+            (F.col("id_tabela") == F.lit(source_table))
+            & (F.col("nome_coluna") == F.lit(column))
         )
-        if conflicting_key:
-            raise ValueError(
-                f"O dicionário contém valores nominais conflitantes para "
-                f"'{source_table}.{column}' e chave "
-                f"'{conflicting_key['_dictionary_key']}'."
-            )
+        .select(
+            F.trim(F.col("chave").cast("string")).alias("_dictionary_key"),
+            F.trim(F.col("valor").cast("string")).alias("_dictionary_value"),
+        )
+        .filter(
+            F.col("_dictionary_key").isNotNull()
+            & F.col("_dictionary_value").isNotNull()
+        )
+        .dropDuplicates()
+    )
+    if not mappings.limit(1).count():
+        raise ValueError(
+            f"O dicionário não contém valores para '{source_table}.{column}'."
+        )
 
-        aliases = (
+    conflicting_key = (
+        mappings.groupBy("_dictionary_key")
+        .agg(F.countDistinct("_dictionary_value").alias("_value_count"))
+        .filter(F.col("_value_count") > 1)
+        .limit(1)
+        .first()
+    )
+    if conflicting_key:
+        raise ValueError(
+            f"O dicionário contém valores nominais conflitantes para "
+            f"'{source_table}.{column}' e chave "
+            f"'{conflicting_key['_dictionary_key']}'."
+        )
+    return mappings
+
+
+def _build_dictionary_aliases(mappings, source_table, column, input_aliases):
+    """Cria lookups por chave, descrição e aliases adicionais autorizados."""
+    aliases = (
+        mappings.select(
+            F.col("_dictionary_key").alias("_lookup"),
+            F.col("_dictionary_key").alias("_key"),
+            F.col("_dictionary_value").alias("_value"),
+        )
+        .unionByName(
             mappings.select(
-                F.col("_dictionary_key").alias("_lookup"),
+                F.col("_dictionary_value").alias("_lookup"),
                 F.col("_dictionary_key").alias("_key"),
                 F.col("_dictionary_value").alias("_value"),
             )
-            .unionByName(
-                mappings.select(
-                    F.col("_dictionary_value").alias("_lookup"),
-                    F.col("_dictionary_key").alias("_key"),
-                    F.col("_dictionary_value").alias("_value"),
-                )
-            )
-            .dropDuplicates()
         )
-        for alias, canonical_key in (input_aliases or {}).items():
-            alias_mapping = (
-                mappings.filter(F.col("_dictionary_key") == F.lit(str(canonical_key)))
-                .select(
-                    F.lit(alias).alias("_lookup"),
-                    F.col("_dictionary_key").alias("_key"),
-                    F.col("_dictionary_value").alias("_value"),
-                )
-                .limit(1)
-            )
-            if not alias_mapping.count():
-                raise ValueError(
-                    f"O alias '{alias}' aponta para a chave inexistente "
-                    f"'{canonical_key}' em '{source_table}.{column}'."
-                )
-            aliases = aliases.unionByName(alias_mapping)
+        .dropDuplicates()
+    )
+    for alias, canonical_key in input_aliases.items():
+        alias_mapping = _build_single_dictionary_alias(
+            mappings, alias, canonical_key, source_table, column
+        )
+        aliases = aliases.unionByName(alias_mapping)
 
-        conflicting_alias = (
-            aliases.groupBy("_lookup")
-            .agg(F.countDistinct("_key").alias("_key_count"))
-            .filter(F.col("_key_count") > 1)
-            .limit(1)
-            .first()
+    conflicting_alias = (
+        aliases.groupBy("_lookup")
+        .agg(F.countDistinct("_key").alias("_key_count"))
+        .filter(F.col("_key_count") > 1)
+        .limit(1)
+        .first()
+    )
+    if conflicting_alias:
+        raise ValueError(
+            f"O dicionário contém uma chave/descrição ambígua para "
+            f"'{source_table}.{column}': '{conflicting_alias['_lookup']}'."
         )
-        if conflicting_alias:
-            raise ValueError(
-                f"O dicionário contém uma chave/descrição ambígua para "
-                f"'{source_table}.{column}': "
-                f"'{conflicting_alias['_lookup']}'."
-            )
+    return aliases
 
-        lookup_column = f"_silver_dictionary_lookup_{index}"
-        key_column = f"_silver_dictionary_key_{index}"
-        nominal_column = f"_silver_dictionary_value_{index}"
-        missing_column = f"_silver_dictionary_missing_{index}"
-        input_column = f"_silver_dictionary_input_{index}"
-        original_type = dataframe.schema[column].dataType
-        aliases = aliases.select(
-            F.col("_lookup").alias(lookup_column),
-            F.col("_key").alias(key_column),
-            F.col("_value").alias(nominal_column),
-        )
-        dataframe = (
-            dataframe.withColumn(input_column, F.trim(F.col(column).cast("string")))
-            .join(
-                aliases,
-                F.col(input_column) == F.col(lookup_column),
-                "left",
-            )
-            .withColumn(
-                missing_column,
-                F.col(input_column).isNotNull() & F.col(nominal_column).isNull(),
-            )
-            .withColumn(
-                column,
-                F.coalesce(F.col(key_column), F.col(input_column)).cast(original_type),
-            )
-            .withColumn(value_column, F.col(nominal_column))
-            .drop(input_column, lookup_column, key_column, nominal_column)
-        )
-        missing_flags.append(missing_column)
 
-    if missing_flags:
-        missing_counts = dataframe.agg(
-            *[
-                F.sum(F.when(F.col(flag), F.lit(1)).otherwise(F.lit(0))).alias(flag)
-                for flag in missing_flags
-            ]
-        ).first()
-        unresolved = [
-            f"{columns[index]} ({missing_counts[flag]:,} linhas)"
-            for index, flag in enumerate(missing_flags)
-            if missing_counts[flag]
+def _build_single_dictionary_alias(
+    mappings, alias, canonical_key, source_table, column
+):
+    """Resolve um alias para uma chave canônica existente."""
+    alias_mapping = (
+        mappings.filter(F.col("_dictionary_key") == F.lit(str(canonical_key)))
+        .select(
+            F.lit(alias).alias("_lookup"),
+            F.col("_dictionary_key").alias("_key"),
+            F.col("_dictionary_value").alias("_value"),
+        )
+        .limit(1)
+    )
+    if not alias_mapping.count():
+        raise ValueError(
+            f"O alias '{alias}' aponta para a chave inexistente "
+            f"'{canonical_key}' em '{source_table}.{column}'."
+        )
+    return alias_mapping
+
+
+def _join_dictionary_mapping(dataframe, aliases, column, index):
+    """Aplica o lookup ao DataFrame e retorna a flag de não correspondência."""
+    value_column = f"{column}_descricao"
+    lookup_column = f"_silver_dictionary_lookup_{index}"
+    key_column = f"_silver_dictionary_key_{index}"
+    nominal_column = f"_silver_dictionary_value_{index}"
+    missing_column = f"_silver_dictionary_missing_{index}"
+    input_column = f"_silver_dictionary_input_{index}"
+    original_type = dataframe.schema[column].dataType
+
+    aliases = aliases.select(
+        F.col("_lookup").alias(lookup_column),
+        F.col("_key").alias(key_column),
+        F.col("_value").alias(nominal_column),
+    )
+    dataframe = (
+        dataframe.withColumn(input_column, F.trim(F.col(column).cast("string")))
+        .join(aliases, F.col(input_column) == F.col(lookup_column), "left")
+        .withColumn(
+            missing_column,
+            F.col(input_column).isNotNull() & F.col(nominal_column).isNull(),
+        )
+        .withColumn(
+            column,
+            F.coalesce(F.col(key_column), F.col(input_column)).cast(original_type),
+        )
+        .withColumn(value_column, F.col(nominal_column))
+        .drop(input_column, lookup_column, key_column, nominal_column)
+    )
+    return dataframe, missing_column
+
+
+def _validate_dictionary_matches(dataframe, source_table, columns, missing_flags):
+    """Falha se algum valor informado não possuir correspondência no dicionário."""
+    if not missing_flags:
+        return dataframe
+    missing_counts = dataframe.agg(
+        *[
+            F.sum(F.when(F.col(flag), F.lit(1)).otherwise(F.lit(0))).alias(flag)
+            for flag in missing_flags
         ]
-        if unresolved:
-            raise ValueError(
-                f"Há valores sem correspondência no dicionário para "
-                f"'{source_table}': {', '.join(unresolved)}."
-            )
-        dataframe = dataframe.drop(*missing_flags)
-
-    return dataframe
+    ).first()
+    unresolved = [
+        f"{columns[index]} ({missing_counts[flag]:,} linhas)"
+        for index, flag in enumerate(missing_flags)
+        if missing_counts[flag]
+    ]
+    if unresolved:
+        raise ValueError(
+            f"Há valores sem correspondência no dicionário para "
+            f"'{source_table}': {', '.join(unresolved)}."
+        )
+    return dataframe.drop(*missing_flags)
 
 
 def enrich_municipality_dimension(municipality, directory, attribute_columns):

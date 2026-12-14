@@ -171,9 +171,7 @@ def attach_official_uf_rates(students, uf_dimension):
         F.col("ano").cast("int").alias("ano"),
         F.col("rede_descricao").cast("string").alias("rede_descricao"),
         F.col("serie").cast("int").alias("serie"),
-        F.col("taxa_alfabetizacao_uf")
-        .cast("double")
-        .alias("taxa_alfabetizacao_uf"),
+        F.col("taxa_alfabetizacao_uf").cast("double").alias("taxa_alfabetizacao_uf"),
     )
     duplicate_key = (
         official_rates.groupBy(*join_keys)
@@ -197,9 +195,7 @@ def aggregate_public_indicators(students, group_columns, uf_dimension=None):
         "rede", F.lit("5")
     )
     if "rede_descricao" in public_students.columns:
-        public_students = public_students.withColumn(
-            "rede_descricao", F.lit("Pública")
-        )
+        public_students = public_students.withColumn("rede_descricao", F.lit("Pública"))
     official_rate_column = None
     if uf_dimension is not None and "sigla_uf" in group_columns:
         public_students = attach_official_uf_rates(public_students, uf_dimension)

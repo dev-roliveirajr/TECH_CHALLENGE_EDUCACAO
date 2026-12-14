@@ -152,3 +152,115 @@ def test_manifest_listing_permission_failure_is_reported():
 
     with pytest.raises(RuntimeError, match="listar os manifestos"):
         get_latest_bronze_manifest(client, "data-bucket")
+
+
+# Cobertura dos helpers da publicação Gold/Silver e leitura de manifestos.
+def _gold_manifest(status="SUCCEEDED", gate="APPROVED", publication="COMMITTED"):
+    return {
+        "status": status,
+        "gate_status": gate,
+        "publication_status": publication,
+        "gold_s3_prefixes": {"alunos": "s3://data-bucket/gold/runs/run-1/alunos/"},
+    }
+
+
+def _s3_client_for_manifests(manifests, bodies, parquet_keys=None):
+    paginator = MagicMock()
+    paginator.paginate.return_value = [{"Contents": manifests}]
+    client = MagicMock(get_paginator=MagicMock(return_value=paginator))
+
+    def get_object(Bucket, Key):
+        from io import BytesIO
+
+        return {"Body": BytesIO(bodies[Key])}
+
+    def paginate(Bucket, Prefix):
+        if Prefix.startswith("gold/runs/"):
+            return [{"Contents": [{"Key": key} for key in (parquet_keys or [])]}]
+        return [{"Contents": manifests}]
+
+    client.get_object.side_effect = get_object
+    client.get_paginator.return_value.paginate.side_effect = paginate
+    return client
+
+
+def test_get_latest_approved_gold_manifest_accepts_latest_committed_output():
+    import json
+    from common.manifest_lib import get_latest_approved_gold_manifest
+
+    key = "auditoria/gold/run=1/manifest.json"
+    manifests = [
+        {"Key": key, "LastModified": datetime(2026, 1, 2, tzinfo=timezone.utc)}
+    ]
+    client = _s3_client_for_manifests(
+        manifests,
+        {key: json.dumps(_gold_manifest()).encode()},
+        ["gold/runs/run-1/alunos/part-000.parquet"],
+    )
+    result = get_latest_approved_gold_manifest(client, "data-bucket", ["alunos"])
+    assert result["publication_status"] == "COMMITTED"
+
+
+def test_get_latest_approved_gold_manifest_skips_unapproved_and_returns_none():
+    import json
+    from common.manifest_lib import get_latest_approved_gold_manifest
+
+    key = "auditoria/gold/run=1/manifest.json"
+    manifest = _gold_manifest(gate="REJECTED")
+    client = _s3_client_for_manifests(
+        [{"Key": key, "LastModified": datetime(2026, 1, 2, tzinfo=timezone.utc)}],
+        {key: json.dumps(manifest).encode()},
+    )
+    assert get_latest_approved_gold_manifest(client, "data-bucket", ["alunos"]) is None
+
+
+def test_get_latest_approved_gold_manifest_rejects_missing_dataset_and_empty_output():
+    import json
+    from common.manifest_lib import get_latest_approved_gold_manifest
+
+    key = "auditoria/gold/run=1/manifest.json"
+    item = [{"Key": key, "LastModified": datetime(2026, 1, 2, tzinfo=timezone.utc)}]
+    missing = _s3_client_for_manifests(
+        item,
+        {key: json.dumps(_gold_manifest()).encode()},
+        ["gold/runs/run-1/alunos/file.parquet"],
+    )
+    with pytest.raises(ValueError, match="datasets obrigatórios"):
+        get_latest_approved_gold_manifest(missing, "data-bucket", ["alunos", "uf"])
+
+    empty = _s3_client_for_manifests(
+        item, {key: json.dumps(_gold_manifest()).encode()}, []
+    )
+    with pytest.raises(ValueError, match="sem Parquet"):
+        get_latest_approved_gold_manifest(empty, "data-bucket", ["alunos"])
+
+
+def test_get_latest_approved_gold_manifest_rejects_invalid_output_uri():
+    import json
+    from common.manifest_lib import get_latest_approved_gold_manifest
+
+    key = "auditoria/gold/run=1/manifest.json"
+    manifest = _gold_manifest()
+    manifest["gold_s3_prefixes"]["alunos"] = "s3://other/gold/runs/run-1/alunos/"
+    client = _s3_client_for_manifests(
+        [{"Key": key, "LastModified": datetime(2026, 1, 2, tzinfo=timezone.utc)}],
+        {key: json.dumps(manifest).encode()},
+    )
+    with pytest.raises(ValueError, match="prefixo inválido"):
+        get_latest_approved_gold_manifest(client, "data-bucket", ["alunos"])
+
+
+def test_gold_manifest_helpers_validate_approval_and_outputs():
+    from common.manifest_lib import _is_approved_commit, _validate_gold_manifest_outputs
+
+    assert _is_approved_commit(_gold_manifest()) is True
+    assert _is_approved_commit(_gold_manifest(publication="PENDING")) is False
+    client = MagicMock()
+    paginator = MagicMock()
+    paginator.paginate.return_value = [
+        {"Contents": [{"Key": "gold/runs/r1/a.parquet"}]}
+    ]
+    client.get_paginator.return_value = paginator
+    _validate_gold_manifest_outputs(
+        client, "data-bucket", "manifest.json", _gold_manifest(), ["alunos"]
+    )

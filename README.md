@@ -28,7 +28,7 @@ O **Compromisso Nacional Criança Alfabetizada** estabelece o objetivo de garant
 
 A pipeline preserva o indicador `alfabetizado` recebido da fonte para os dados oficiais e usa `peso_aluno` para calcular taxas ponderadas. Ela não reclassifica os microdados oficiais a partir da proficiência. O gerador de eventos sintéticos, por sua vez, simula a regra de 743 pontos para produzir dados de teste.
 
-O projeto publica indicadores por município, UF e Brasil, comparativos com a meta e Feature Stores Parquet. A meta usada nas análises é exclusivamente a **meta pactuada oficial de 80% em 2030**. O compromisso amplo de universalização não é tratado como uma segunda meta numérica de 100% nos comparativos.
+O projeto publica indicadores e comparativos por município, UF e Brasil (`gold_desempenho_municipios`, `gold_desempenho_ufs`, `gold_desempenho_brasil`) e a Feature Store em nível de aluno (`gold_alunos_features`) em Parquet. Os comparativos da camada Gold utilizam a **trajetória anual pactuada oficial (`meta_alfabetizacao_YYYY`, de 2024 a 2030)** proveniente das tabelas Silver de metas (`metas_municipio`, `metas_uf` e `metas_brasil`), selecionando a meta correspondente ao `ano` de cada registro e mantendo `meta_alfabetizacao_2030` (80% para a rede pública) como coluna de referência complementar. O compromisso amplo de universalização (100%) não é tratado como uma segunda meta numérica nos comparativos.
 
 ## Arquitetura implementada
 
@@ -50,7 +50,7 @@ flowchart LR
     GOLD["S3 Gold<br/>Parquet"]
     CATALOG["Glue Data Catalog"]
     AUDIT["S3 auditoria/<br/>manifestos JSON"]
-    LOCAL["data/features/<br/>Parquets consolidados"]
+    LOCAL["data/features/<br/>Parquets locais (.gitignore)"]
     CW["CloudWatch<br/>Logs, dashboard e alarms"]
 
     BQ --> J1 --> BRONZE --> J2 --> SILVER --> J3 --> GOLD
@@ -77,9 +77,9 @@ flowchart LR
 ### Fluxo batch
 
 1. `01_bronze_ingestion` consulta metadados das oito entidades do BigQuery e lê pelo conector Spark BigQuery quando detecta uma versão nova ou dados ausentes.
-2. `02_silver_processing` lê os prefixos validados pelo manifesto Bronze, aplica padronização e deduplicação, publica a dimensão municipal enriquecida em `silver/dim_municipio/` e o fato curado de alunos em `silver/alunos_curado/`.
-3. `03_gold_aggregation` agrega indicadores municipais, de UF e nacionais, constrói comparativos e Feature Stores e registra as tabelas Gold no Glue Data Catalog.
-4. O orquestrador baixa e consolida os arquivos Gold em `data/features/` para análise local.
+2. `02_silver_processing` lê os prefixos validados pelo manifesto Bronze, aplica padronização pelo dicionário, deduplicação e travas bloqueantes de qualidade (`quality_report.json`), publicando as dimensões enriquecidas (`silver/dim_municipio/` e `silver/dim_uf/`), as metas (`silver/metas_*`) e o fato curado de alunos em `silver/alunos_curado/`.
+3. `03_gold_aggregation` aplica filtros de elegibilidade por granularidade, agrega indicadores municipais, de UF e nacionais, executa validação cruzada bloqueante, constrói comparativos com metas anuais (`gold_desempenho_*`) e a Feature Store individual (`gold_alunos_features`), registrando as quatro tabelas Gold no Glue Data Catalog.
+4. O orquestrador baixa e consolida os quatro arquivos Gold em `data/features/` (pasta com `.parquet` ignorados pelo Git via `.gitignore`) para análise local.
 
 ### Fluxo de eventos
 
@@ -113,7 +113,7 @@ flowchart LR
 | Duplicidade e entrega de eventos | O processamento usa checkpoints e upsert Delta por chave. Duplicatas dentro do micro-lote são reduzidas pelo evento mais recente (desempate por `event_id`); a chave de upsert evita inserir novamente a mesma entidade/ano. A semântica operacional deve ser tratada como **at-least-once**, não como exactly-once ponta a ponta. | Eventos inválidos são isolados em quarentena/DLQ e registrados no relatório de qualidade; eventos válidos do mesmo lote continuam sendo processados. A rotina de reenvio seletivo da quarentena não é automatizada. |
 | Data Lake vs. Data Warehouse | S3 é o armazenamento durável em camadas, usando Parquet/Delta; Glue Catalog registra schemas e locais; Athena pode consultar os dados catalogados. | O Glue Catalog não é um Data Warehouse. Um warehouse como Redshift não foi implantado e só deve ser considerado se houver necessidade de workloads SQL concorrentes, baixa latência ou serving analítico dedicado. |
 | Bronze e preservação histórica | Bronze é particionada por `ref_ano`, `ref_mes` e `ref_dia`. O Spark usa `partitionOverwriteMode=DYNAMIC`: sobrescreve as partições escritas, preservando as demais. Marcadores `source_versions` evitam reler entidades sem mudança. | A retenção de eventos brutos é diferente: a regra Lifecycle do S3 expira `bronze/events_raw_landing/` após o prazo configurado (padrão 7 dias). |
-| Multi-cloud | BigQuery/GCP é a origem publicada já disponível; AWS Glue e S3 são o ambiente de processamento e destino. A chave de serviço GCP é mantida no Secrets Manager para o job. | Todos os custos envolvidos (AWS Glue + GCP Scan + Egress) são consolidados no cabeçalho e na seção FinOps dos relatórios de execução. |
+| Multi-cloud | BigQuery/GCP é a origem publicada já disponível; AWS Glue e S3 são o ambiente de processamento e destino. A chave de serviço GCP é mantida no Secrets Manager para o job. | Todos os custos envolvidos (AWS Glue + GCP Scan + Egress + S3 Storage) são consolidados no monitoramento e na seção FinOps. |
 
 ## Mapa dos artefatos
 
@@ -125,7 +125,7 @@ flowchart LR
 ├── Makefile
 ├── data/
 │   ├── events_landing/                  # Landing local para testes
-│   ├── features/                        # Parquets Gold consolidados localmente
+│   ├── features/                        # Parquets Gold sincronizados localmente (ignorado pelo Git; ver data_features_readme.md)
 │   └── auditoria/                       # Manifestos de execuções locais
 ├── docs/
 │   ├── ingestion_bronze_layer.md
@@ -168,12 +168,10 @@ O repositório ignora `.env` e `gcp_key.json`/`gcp-key.json`; esses arquivos nã
 ```bash
 git clone <URL_DO_REPOSITORIO>
 cd TECH_CHALLENGE_EDUCACAO
-
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 pip install -r requirements.txt
-
 cp .env_example .env
 # Edite .env e disponibilize a credencial GCP local no caminho configurado.
 aws sts get-caller-identity
@@ -202,7 +200,7 @@ Detalhes e comportamento em falhas parciais: [docs/deploy_aws_setup.md](docs/dep
 python src/pipeline_batch.py
 ```
 
-O processo local dispara os jobs Glue em sequência, consulta seu status e logs e interrompe o fluxo se uma etapa falhar. Ao final, sincroniza os nove datasets Gold para `data/features/`. A primeira execução pode ler as sete entidades no BigQuery; nas execuções seguintes, os marcadores de versão permitem ignorar tabelas inalteradas.
+O processo local dispara os jobs Glue em sequência, consulta seu status e logs e interrompe o fluxo se uma etapa falhar. Ao final, sincroniza os quatro datasets Gold (`gold_desempenho_municipios`, `gold_desempenho_ufs`, `gold_desempenho_brasil` e `gold_alunos_features`) para `data/features/` (arquivos `.parquet` ignorados pelo `.gitignore` devido ao volume de `gold_alunos_features.parquet`, superior a 100 MB). A primeira execução lê as oito entidades no BigQuery; nas execuções seguintes, os marcadores de versão permitem ignorar tabelas inalteradas.
 
 ### Eventos e reprocessamento Gold
 
@@ -225,16 +223,20 @@ jupyter notebook notebooks/eda_analytics.ipynb
 pytest
 ```
 
-O notebook usa Parquets em `data/features/`. No snapshot atual, 2023 e 2024 são dados oficiais; 2025 e 2026 contêm eventos sintéticos e são identificados separadamente. Consulte [notebooks/notebooks_README.md](notebooks/notebooks_README.md).
+O notebook usa os Parquets sincronizados localmente em `data/features/` (gerados após rodar `pipeline_batch.py` ou `pipeline_events.py`, pois os `.parquet` ficam no `.gitignore`). No snapshot atual, 2023, 2024 e 2025 refletem os dados oficiais do BigQuery; eventos sintéticos são identificados pela coluna `_source = "streaming_event"` na camada Silver. Consulte [notebooks/notebooks_README.md](notebooks/notebooks_README.md).
 
 ## Qualidade, histórico e auditoria
 
 - **Regras informativas:** a Silver registra diagnósticos de schema, nulos, volume e duplicidades das entidades de entrada; duplicidades são tratadas conforme as chaves de negócio configuradas.
-- **Trava bloqueante:** o `Match Ratio` mede a proporção de alunos com correspondência na dimensão municipal. O limiar padrão é **95%** (`JOIN_MATCH_THRESHOLD=95.0`); `BLOCK_ON_QUALITY_FAILURE=true` interrompe a execução quando a taxa fica abaixo dele.
-- **Indicador Gold:** taxa ponderada `100 × soma(peso_aluno dos alfabetizados) / soma(peso_aluno)`. A validação cruzada municipal é executada quando há taxa publicada compatível; nas execuções recentes, a divergência média observada foi **0,037%**, abaixo da tolerância de **2%**.
-- **Meta:** comparativos Gold usam a meta pactuada oficial de **80% em 2030**. Não se aplica meta aspiracional de 100%.
-- **Manifestos:** cada job registra status, identificadores, entradas/saídas e métricas em `s3://<bucket>/auditoria/{bronze|silver|gold|events}/.../manifest.json`. O processador de eventos também grava um manifesto de atualização em `auditoria/silver/` para invalidar o skip da Gold.
-- **Relatórios locais:** os orquestradores podem gerar Markdown em `reports/job_executions/`. Esse diretório está no `.gitignore`; os relatórios não são automaticamente publicados no repositório.
+- **Travas bloqueantes (Silver):** o relatório `quality_report.json` é gravado no S3 antes da publicação e interrompe o job (`BLOCK_ON_QUALITY_FAILURE=true`) se qualquer regra bloqueante falhar:
+  - `SILVER-MUNICIPALITY-MATCH-RATIO`: proporção de alunos com correspondência em `dim_municipio` (limiar padrão `JOIN_MATCH_THRESHOLD=95.0`).
+  - `SILVER-JOIN-CARDINALITY`: impede multiplicação de linhas nos joins dimensionais.
+  - `SILVER-STUDENTS-UNIQUENESS`: exige zero duplicidades na chave `(id_aluno, ano)`.
+  - `SILVER-STUDENTS-NULL-THRESHOLD`: exige `0,0%` de nulos em `id_aluno`, `ano`, `serie` e `alfabetizado`, e tolera até `1,0%` em `id_municipio` e `rede`.
+  - `SILVER-OFFICIAL-TARGET-CONTRACT`: valida contrato e dicionário das tabelas de metas.
+- **Indicador Gold e validação cruzada bloqueante:** taxa ponderada `100 × soma(peso_aluno dos alfabetizados) / soma(peso_aluno)`. A validação cruzada municipal (`check_cross_validation` com `raise_on_failure=True`) compara a taxa recalculada com a taxa oficial do Inep e bloqueia a gravação Gold caso a divergência média exceda `2%` (na execução de 2026-12-14, a divergência média observada foi **0,024%**).
+- **Meta:** comparativos Gold utilizam a **meta pactuada anual (`meta_alfabetizacao_YYYY`)** correspondente ao ano, rede e geografia de cada indicador, mantendo `meta_alfabetizacao_2030` (80% para a rede pública) como referência complementar e preservando o terceiro estado (`Sem Meta Cadastrada` / `Sem Resultado Calculado`). Não se aplica meta aspiracional de 100%.
+- **Manifestos e relatórios:** cada job registra status, identificadores, entradas/saídas e métricas em `s3://<bucket>/auditoria/{bronze|silver|gold|events}/.../manifest.json`. O processador de eventos também grava um manifesto de atualização em `auditoria/silver/` para invalidar o skip da Gold. Os relatórios Markdown gerados em `reports/job_executions/` ficam no `.gitignore`; eles não são automaticamente publicados no repositório.
 
 Consulte [Bronze](docs/ingestion_bronze_layer.md), [Silver e qualidade](docs/quality_silver_layer.md), [Gold](docs/aggregate_gold_layer.md) e [eventos](docs/events_processor.md).
 
@@ -251,25 +253,33 @@ Capturas disponíveis: [dashboard](docs/evidences/dashboard_aws_observabilidade.
 
 ## FinOps: medições e projeção
 
-##### Fontes de Precificação Oficial & URLs de Consulta
-Para garantir transparência, auditabilidade e reprodutibilidade nos cálculos de FinOps Multi-Cloud, as tarifas vigentes dos provedores de nuvem são consultadas diretamente na documentação oficial:
-*   **GCP BigQuery On-Demand Scan Pricing**: [https://cloud.google.com/bigquery/pricing](https://cloud.google.com/bigquery/pricing) (*Tarifa base: US$ 6,25 por TB escaneado*)
-*   **GCP Network Egress Pricing (GCP ➔ AWS)**: [https://cloud.google.com/vpc/network-pricing](https://cloud.google.com/vpc/network-pricing) (*Tarifa base: US$ 0,12 por GB de tráfego inter-nuvens*)
+#### Fontes de Precificação Oficial & URLs de Consulta
 
-##### Parametrização via Variáveis de Ambiente (`.env`)
+Para garantir transparência, auditabilidade e reprodutibilidade nos cálculos de FinOps Multi-Cloud, as tarifas vigentes dos provedores de nuvem são consultadas diretamente na documentação oficial:
+
+* **GCP BigQuery On-Demand Scan Pricing**: [https://cloud.google.com/bigquery/pricing](https://cloud.google.com/bigquery/pricing) (*Tarifa base: US$ 6,25 por TB escaneado*)
+* **GCP Network Egress Pricing (GCP ➔ AWS)**: [https://cloud.google.com/vpc/network-pricing](https://cloud.google.com/vpc/network-pricing) (*Tarifa base: US$ 0,12 por GB de tráfego inter-nuvens*)
+* **Amazon S3 Standard Storage (`us-east-1`)**: [https://aws.amazon.com/s3/pricing/](https://aws.amazon.com/s3/pricing/) (*Tarifa base: US$ 0,023 por GB-mês*)
+
+#### Parametrização via Variáveis de Ambiente (`.env`)
+
 Os valores das tarifas são parametrizados no arquivo `.env`:
+
 ```bash
 FINOPS_GCP_BQ_SCAN_COST_USD_PER_TB=6.25
 FINOPS_GCP_EGRESS_COST_USD_PER_GB=0.12
+FINOPS_S3_STORAGE_COST_USD_PER_GB=0.023
 ```
 
-##### Fórmula de Cálculo Multi-Cloud (Camada Bronze)
+#### Fórmula de Cálculo Multi-Cloud (Camada Bronze)
+
 $$\text{Custo FinOps GCP (USD)} = \left(\frac{\text{Bytes Escaneados}}{1024^4} \times 6.25\right) + \left(\frac{\text{Bytes Transferidos}}{1024^3} \times 0.12\right)$$
 
 $$\text{Custo Total de Execução do Job (USD)} = \text{Custo Computacional AWS Glue} + \text{Custo FinOps GCP (Scan + Egress)}$$
 
-##### Tabela Consolidada de Execução Real e Projeção
-As medições abaixo consolidam **todos os custos** de execução real em AWS Glue (2 DPUs G.1X a US$ 0,44/DPU-h) combinadas com as estimativas Multi-Cloud calculadas para a Camada Bronze (GCP BigQuery Scan + Egress).
+#### Tabela Consolidada de Execução Real e Projeção
+
+As medições abaixo consolidam **todos os custos** de execução real em AWS Glue (2 DPUs G.1X a US$ 0,44/DPU-h) combinadas com as estimativas Multi-Cloud calculadas para a Camada Bronze (GCP BigQuery Scan + Egress) e o armazenamento no Amazon S3 (medido por `python src/monitor/metrics_fetcher.py` ou `aws s3 ls s3://<SEU_BUCKET> --recursive --summarize`).
 
 | Serviço / Camada | Unidade | Quantidade medida por execução | Preço unitário usado | Custo FinOps Est. (USD) | Projeção mensal (30 ciclos) |
 | ------ | ------ | ------ | ------ | ------ | ------ |
@@ -279,37 +289,47 @@ As medições abaixo consolidam **todos os custos** de execução real em AWS Gl
 | Glue 03_gold_aggregation — ciclo batch | DPU-h | 0,0967 DPU-h | US$ 0,44/DPU-h | **US$ 0,042548** | US$ 1,28 |
 | Glue 04_events_processor | DPU-h | 0,0944 DPU-h | US$ 0,44/DPU-h | **US$ 0,041536** | US$ 1,25 |
 | Glue 03_gold_aggregation — após eventos | DPU-h | 0,0961 DPU-h | US$ 0,44/DPU-h | **US$ 0,042284** | US$ 1,27 |
+| **Amazon S3 (Armazenamento Bronze/Silver/Gold/Auditoria)** | GB-mês | `<X,XX>` GB ocupados no bucket | US$ 0,023 / GB-mês | — *(custo contínuo)* | **`US$ <X,XX * 0,023>` / mês** |
 | **CUSTO TOTAL DE EXECUÇÃO DO JOB (CAMADA BRONZE FULL)** | — | **0,0778 DPU-h + 258,97 MB BQ/Egress** | — | **US$ 0,066123 / ciclo** | **US$ 1,99 / mês** |
-| **CUSTO TOTAL DE EXECUÇÃO DO PIPELINE COMPLETO (CICLO)** | — | **0,4711 DPU-h + 258,97 MB BQ/Egress** | — | **US$ 0,239175 / ciclo** | **US$ 7,18 / mês** |
+| **CUSTO TOTAL DE EXECUÇÃO DO PIPELINE COMPLETO (CICLO)** | — | **0,4711 DPU-h + 258,97 MB BQ/Egress** | — | **US$ 0,239175 / ciclo** | **US$ 7,18 / mês + S3** |
 
-#### Aplicação em IA e prevenção de target leakage
-A Gold persiste os dados para a Fase 3 em saídas distintas: `gold_features_*`
-contém variáveis descritivas e chaves; `gold_desempenho_vs_metas*` contém taxa,
-meta, gap e `status_meta` para análise. As tabelas de comparação não devem ser
-usadas diretamente como matriz `X`.
+## Aplicação em IA e prevenção de target leakage
 
-A Fase 2 não cria exemplos de treino, não desloca variáveis para `t-1` e não
-define o alvo do modelo. Na Fase 3, o alvo individual `alfabetizado`, a seleção
-de features, a política temporal e a validação do modelo serão definidos no
-dataset de modelagem, evitando incluir como preditores resultados do próprio
-período previsto.
+A Gold persiste os dados para a Fase 3 em saídas distintas: `gold_alunos_features` contém variáveis descritivas e chaves em nível de aluno (enriquecidas com contexto municipal e estadual, sem resultados de comparação); `gold_desempenho_municipios`, `gold_desempenho_ufs` e `gold_desempenho_brasil` concentram taxa recalculada, meta anual/2030, gap em pontos percentuais e status para análise. As tabelas `gold_desempenho_*` não devem ser usadas diretamente como matriz `X`.
+
+A Fase 2 não cria exemplos de treino, não desloca variáveis para `t-1` e não define o alvo do modelo. Na Fase 3, o alvo individual `alfabetizado`, a seleção de features, a política temporal e a validação do modelo serão definidos no dataset de modelagem, evitando incluir como preditores resultados do próprio período previsto.
 
 ## Limitações conhecidas e próximos passos
 
-- Os eventos de alunos/metas são sintéticos e voltados a validar o mecanismo. Eles não representam resultados oficiais nem atualização oficial das metas; no snapshot analisado, 2025 e 2026 contêm registros de teste.
+- Os eventos de alunos/metas são sintéticos e voltados a validar o mecanismo. Eles não representam resultados oficiais nem atualização oficial das metas.
 - O consumidor é acionado sob demanda sobre arquivos no S3; não há mensageria contínua, SLA de baixa latência ou escalonamento automático de consumidores.
 - Eventos inválidos são isolados em quarentena/DLQ; a rotina de reenvio seletivo da quarentena ainda não é automatizada.
 - A camada Gold consome as tabelas Silver de metas oficiais por município, UF e Brasil; atualizações de metas precisam estar presentes nesses destinos Silver para participarem dos comparativos.
 - A leitura de fonte oficial é via BigQuery. Bytes escaneados, custo/egress GCP e atualização automática quando a fonte oficial muda precisam ser acompanhados no faturamento da origem.
 - Alarmes CloudWatch não enviam SNS/e-mail. A notificação por SMTP pertence ao orquestrador local e depende de ele estar ativo e configurado.
-- O job Silver batch registra as tabelas de metas no Glue Catalog. O processador de eventos atualiza os destinos Delta correspondentes; a consulta dessas tabelas deve usar a versão de Athena compatível com Delta Lake.
+- O job Silver batch registra as dimensões e tabelas de metas no Glue Catalog. O processador de eventos atualiza os destinos Delta correspondentes; a consulta dessas tabelas deve usar a versão de Athena compatível com Delta Lake.
 - A Feature Store não é um pipeline de ML completo nem impõe sozinha prevenção de target leakage.
 
 ## Evidências e reprodutibilidade
 
-### Snapshot de execução AWS
+### Validação de contrato Silver/Gold — 2026-12-14 UTC
 
-Os identificadores abaixo permitem localizar as execuções no AWS Glue. Custos de Glue são estimativas baseadas em DPU-h do relatório; contagens Gold/Silver são do relatório e, para as quatro tabelas principais, foram conferidas em `COUNT(*)` no catálogo pelo usuário.
+| Job | Run ID | Resultado observado |
+|---|---|---|
+| `02_silver_processing` | `jr_9ab3917e74693b9bb0f5175c255c6afd5cfa84cd958a29d39ffc4070cd07bcd8` | `SUCCEEDED`; 6.090.791 alunos; Match Ratio 99,99%; 0 duplicidades; `silver_dim_uf` e `_source_date_ref` publicados |
+| `03_gold_aggregation` | `jr_73ee02b28f6bcd728816a21057407b7106aee55182f7cd71b89e0670c21b68f3` | `SUCCEEDED`; divergência média 0,024%; 4 tabelas Gold publicadas |
+
+| Tabela consultada / gerada | Linhas registradas |
+|---|---:|
+| `silver_alunos_curado` | 6.090.791 |
+| `gold_desempenho_municipios` | 18.991 |
+| `gold_desempenho_ufs` | 224 |
+| `gold_desempenho_brasil` | 10 |
+| `gold_alunos_features` | 6.090.791 |
+
+### Snapshot de execução AWS (histórico — 2026-11-03 UTC)
+
+Os identificadores abaixo registram o snapshot inicial de referência no AWS Glue.
 
 | Job | Run ID | Resultado observado |
 |---|---|---|
@@ -318,15 +338,6 @@ Os identificadores abaixo permitem localizar as execuções no AWS Glue. Custos 
 | `04_events_processor` | `jr_7b322e417fc2b4a3e93d7fa6661f72ae8379acc93436a2441054dd66bc1c8a8f` | `SUCCEEDED`; 100 eventos de alunos + 3 eventos de metas |
 | `03_gold_aggregation` pós-eventos | `jr_107a78d671a202995528b53cd1d93849cf3de24b362d453ff6cab21ee2d81397` | `SUCCEEDED`; 3.868.099 linhas Silver lidas; divergência média 0,037% |
 
-| Tabela consultada | `COUNT(*)` |
-|---|---:|
-| `silver_alunos_curado` | 3.868.099 |
-| `gold_indicadores_municipais` | 12.469 |
-| `gold_desempenho_vs_metas` | 10.295 |
-| `gold_features_alfabetizacao` | 10.295 |
-
-Na mesma execução Gold, o relatório registrou `gold_indicadores_uf=145`, `gold_indicadores_brasil=9`, 89 linhas de comparativo/Feature Store UF e 4 linhas de comparativo/Feature Store Brasil. As tabelas e artefatos foram atualizados às **2026-11-03 UTC**.
-
 ### Validação de eventos e contrato Gold — 2026-12-04 UTC
 
 | Job | Run ID | Resultado observado |
@@ -334,11 +345,7 @@ Na mesma execução Gold, o relatório registrou `gold_indicadores_uf=145`, `gol
 | `04_events_processor` | `jr_1b7967763f579cf6deebfbd911fecd20982d4dace9141b556fdf082149817ec1` | `SUCCEEDED`; 71 eventos de alunos e 11 eventos de metas válidos; 0 em quarentena |
 | `03_gold_aggregation` pós-eventos | `jr_967cb3a9dfff8043b8f77aba3683202b85bdab2eae8270556ce698cb89048fc2` | `SUCCEEDED`; 3.868.069 linhas Silver lidas; divergência média 0,042% |
 
-As Feature Stores locais foram conferidas sem colunas de taxa, meta, gap,
-status ou `_source`. Os comparativos usaram a coluna anual correspondente;
-eventos com `ano=2024` atualizaram as comparações de 2024 para as chaves com
-indicadores correspondentes. A unicidade da chave Silver `id_aluno + ano` foi
-verificada após a execução, sem duplicatas ou chaves nulas.
+As Feature Stores locais foram conferidas sem colunas de taxa, meta, gap, status ou `_source`. Os comparativos usaram a coluna anual correspondente; eventos com `ano=2024` atualizaram as comparações de 2024 para as chaves com indicadores correspondentes. A unicidade da chave Silver `id_aluno + ano` foi verificada após a execução, sem duplicatas ou chaves nulas.
 
 Os manifestos correspondentes ficam no bucket configurado nos prefixos `auditoria/bronze/`, `auditoria/silver/`, `auditoria/events/` e `auditoria/gold/`, organizados por `ingestion_date` e `run_id`. Os relatórios Markdown locais são emitidos em `reports/job_executions/`, mas o diretório é ignorado pelo Git; mantenha os IDs e evidências publicados ou registre os relatórios em armazenamento apropriado para auditoria durável.
 
