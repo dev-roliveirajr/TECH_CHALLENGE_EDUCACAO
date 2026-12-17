@@ -159,6 +159,7 @@ def sync_gold_features_locally():
     - data/gold_desempenho_ufs.parquet
     - data/gold_desempenho_brasil.parquet
     - data/gold_alunos_features.parquet
+    - data/silver_dim_municipio.parquet
     """
     print("\n--------------------------------------------------")
     print(" Sincronizando e consolidando datasets Gold localmente em 'data/'...")
@@ -173,6 +174,7 @@ def sync_gold_features_locally():
         "gold_desempenho_ufs": "gold/gold_desempenho_ufs/",
         "gold_desempenho_brasil": "gold/gold_desempenho_brasil/",
         "gold_alunos_features": "gold/gold_alunos_features/",
+        "silver_dim_municipio": "silver/dim_municipio/",
     }
 
     for dataset_name, s3_prefix in gold_datasets.items():
