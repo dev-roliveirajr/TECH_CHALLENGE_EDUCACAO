@@ -229,3 +229,6 @@ gcp_key.json
 # Data Features
 #/data/*
 #!/data/data_features_readme.md
+
+# Specs SDD
+.specs
